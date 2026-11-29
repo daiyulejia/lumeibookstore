@@ -49,7 +49,7 @@ from ..models import Book, BookResult, Chapter
 # 「这一条结果是不是在说这本书」只有 `normalize` 认得全（繁转简/去标点/
 # 剥 SEO 尾巴）。用裸 `in` 比对会把「三體」「《三体》（全集）」判成不匹配。
 from ..relevance import kw_terms, normalize as _norm
-from ..utils import (fast_mode, fetch_text, host_of,
+from ..utils import (fast_mode, fetch_text, host_of, mark_blocked,
                      normalize_title)
 from .base import Source, tidy_content
 
@@ -107,6 +107,22 @@ _BAD_TITLE = re.compile(
 )
 
 
+def _order_sites(items) -> list:
+    """扇出顺序：按「有效成功次数」降序，同分按 host 稳定排。
+
+    「有效」= `ok` 减去被限速的次数（`registry.busy_count`）。
+    为什么扣（2026-11-29）：`www.axxsw.net` 凭历史 `ok=60` 一直排在最前面，
+    但它每轮只回一张 59 字节的限速页（`fail_shape` 涨到 348）——
+    那些轮次它一条都没给，而且错在我们（30 秒内问了两次）。
+    扣到 0 为止，**不排除**任何站：预算够照样轮得到，只是不再优先。
+    """
+    return sorted(
+        items,
+        key=lambda kv: (-max(0, int(kv[1].get("ok", 0))
+                             - registry.busy_count(kv[1])), kv[0]),
+    )
+
+
 class RegistrySource(Source):
     """来源库里的「可搜站」—— 参与常规扇出的自有源。"""
 
@@ -147,11 +163,8 @@ class RegistrySource(Source):
             return []
 
         # 按「这个站历史上成功过几次」排，老大难的站放后面 ——
-        # 预算不够时可以少打几个。
-        ordered = sorted(
-            sites.items(),
-            key=lambda kv: (-int(kv[1].get("ok", 0)), kv[0]),
-        )
+        # 预算不够时可以少打几个。扣掉被限速的轮次（见 `_order_sites`）。
+        ordered = _order_sites(sites.items())
         # 试用站一律排在正常站**之后**：它们是待证的假设，不许挤掉已确认的资产。
         if prob:
             ordered += sorted(
@@ -367,8 +380,26 @@ class RegistrySource(Source):
         #   更别作废模板 —— 它是活的，只是嫌我们太快）。
         #   和空结果页同时成立时**让空结果页优先**：那笔账（miss）是有信息的。
         if (not items) and (not empty_page) and _looks_like_busy_page(html):
-            logger.debug("自有来源 %s 疑似限速页（关键词=%s），本次不记账",
-                         host, keyword)
+            # ⚠ 不能只留 debug（2026-11-29）。原来这行是 `logger.debug`，
+            #   而默认日志级别是 INFO —— 于是「这个站每次搜索都回限速页」
+            #   在线上**一行都不留**。axxsw 白打了 348 次才发现，
+            #   正好踩中 10-30「源池 22→15 零字段」、11-11「删站零字段」
+            #   同一件事：状态变了却没有任何一行日志。
+            #   同时记一笔账：这是"我们打太快"的证据，不是站的失败；
+            #   扇出排序要读它（`registry.busy_count`），否则它每次
+            #   都排在前面、每次都白占一个并发槽。
+            _wait = sitelearn.throttle_wait(html)
+            logger.info("自有来源 %s 回了限速页（要求间隔 %s 秒，关键词=%s），"
+                        "本次不记账", host, _wait or "?", keyword)
+            registry.note_search_busy(host)
+            # 站方明说了「隔 N 秒再问」，那就**真的**隔 N 秒（2026-11-29）。
+            # 不做这一步的后果：用户连搜两本书，第二轮立刻再撞一次同一个
+            # 限速页 —— 它本来要求的时长我们都知道，却还是白发一次请求、
+            # 白占一个并发槽。冷却期间的请求会被 `fetch_text` 快速失败，
+            # 走 `LocalCooldown` → 账本记 `自限=`（11-16 已分好类，不会被
+            # 当成"源挂了"）。认不出秒数时给 30 秒 —— 那是这类弹窗最常见
+            # 的档位，宁可少问一次，也别按秒级去撞。
+            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))
             return []
 
         # ---- 「抽到一屏链接、却一条都不含关键词」是哪种 0 条？（2026-11-18）----
@@ -838,9 +869,28 @@ def _looks_like_busy_page(html: str) -> bool:
     限速页说明这个站是活的、模板可能也是好的，只是我们打得太密 ——
     它既不该记 `search_miss`（会让复盘以为这站覆盖窄），
     更不该记 `search_shape`（那会把模板作废）。
+
+    ⚠ 2026-11-29：判据**必须**先问 `sitelearn.throttle_wait()`，不能用下面
+      那张短语表当主判据。线上 11-29 实测 `www.axxsw.net` 回了 **59 字节**的
+
+          <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
+
+      这张表认的是「间隔时间」「两次搜索」这类**完整句子**，而站方写的是
+      「搜索间隔」，于是认不出来 → 走进 `raw=0` 分支 → 记成
+      `FAIL_SHAPE`（"模板打开的不是搜索页"）→ 库里 `fail_shape` 涨到 **348**。
+      而它是活的、只是嫌我们 30 秒内问了两次。
+
+      这不是孤例，是**同一件事的第三份实现**：
+        · `sitelearn._THROTTLE_RES` —— 认得「搜索间隔 N 秒」（夜间复核用）
+        · `adapter._SEARCH_COOLDOWN_RE` —— 也认得（学站适配用）
+        · 本函数原来的短语表 —— **认不出**（实搜用）
+      任何一份落后，就会把"我们打太快"记成"站坏了"，处置正好相反。
+      所以这里改成调用唯一实现，短语表只留作「没写秒数的限速话术」兜底。
     """
     if not html:
         return False
+    if sitelearn.throttle_wait(html):
+        return True
     low = html.lower()
     return any(m in low for m in _BUSY_MARKERS)
 

@@ -291,6 +291,82 @@ def _run() -> int:
         if not reason.strip():
             bad(f"白名单 `{key}` 没写理由 —— 没有理由的例外就是漏读")
 
+    # =================================================================
+    section("7. 「站方要求搜索间隔」的判据只许有一份实现")
+    # 2026-11-29 复盘：同一件事全仓**三份手写**，第三份落后了 ——
+    #   · `sitelearn._THROTTLE_RES`      —— 认「搜索间隔 N 秒」（夜间复核用）
+    #   · `adapter._SEARCH_COOLDOWN_RE`  —— 也认（学站适配用）
+    #   · `registry_source._BUSY_MARKERS` —— **认不出**（实搜用，短语白名单）
+    # 后果：`www.axxsw.net` 的 59 字节
+    #   <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
+    # 不含「间隔时间」「两次搜索」，于是被判成"模板打开的不是搜索页"，
+    # `fail_shape` 涨到 348；又因为 `search_hit=34 > 0`，`_shape_dead` 的
+    # `hit == 0` 门槛让它**永久免疫**，每轮搜索白打一个并发槽。
+    #
+    # 闸门：凡新增的「间隔 + 秒」正则判据，必须在白名单里写明理由 ——
+    # 第四份出现时这里会红。白名单本身就是复盘材料（同 §6 的做法）。
+    allowed_judge = {
+        "app/sitelearn.py": "唯一实现 throttle_wait()，其他人必须调它",
+        "app/sources/adapter.py": "历史遗留（学站适配取秒数，20s 上限），待收敛到 throttle_wait",
+    }
+    found_judge: dict[str, list[int]] = {}
+    for _p in sorted((ROOT / "app").rglob("*.py")):
+        try:
+            _tree = ast.parse(_p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        for _n in ast.walk(_tree):
+            if (isinstance(_n, ast.Call)
+                    and isinstance(_n.func, ast.Attribute)
+                    and _n.func.attr == "compile"
+                    and _n.args
+                    and isinstance(_n.args[0], ast.Constant)
+                    and isinstance(_n.args[0].value, str)
+                    and "间隔" in _n.args[0].value):
+                found_judge.setdefault(_p.relative_to(ROOT).as_posix(), []).append(_n.lineno)
+    stray = {k: v for k, v in found_judge.items() if k not in allowed_judge}
+    if stray:
+        bad("又手写了一处「搜索间隔」判据（请改成调用 sitelearn.throttle_wait）："
+            + "；".join(f"{k}:{v}" for k, v in stray.items()))
+    else:
+        ok(f"「搜索间隔」判据只在 {len(found_judge)} 个已登记的位置"
+           f"（{', '.join(sorted(found_judge))}）")
+    # 白名单里没有理由的，等同漏判
+    for key, reason in allowed_judge.items():
+        if not reason.strip():
+            bad(f"白名单 `{key}` 没写理由 —— 没有理由的例外就是漏读")
+    # 实搜这条路径必须调用唯一实现：光有白名单不够，得钉住"它确实调了"。
+    _rs_src = (ROOT / "app" / "sources" / "registry_source.py").read_text(encoding="utf-8")
+    _rs_tree = ast.parse(_rs_src)
+    _busy_fn = next((n for n in ast.walk(_rs_tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == "_looks_like_busy_page"),
+                    None)
+    _calls_throttle = _busy_fn is not None and any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "throttle_wait"
+        for n in ast.walk(_busy_fn))
+    if _calls_throttle:
+        ok("`_looks_like_busy_page` 调用的是唯一实现（没有另写一份）")
+    else:
+        bad("`_looks_like_busy_page` 没调 sitelearn.throttle_wait —— "
+            "它又变成一份独立判据了，认不出「搜索间隔 N 秒」只是时间问题")
+    # 扫描器自检：喂一段合成源码，必须是"能抓"的
+    _probe = ast.parse(
+        "import re\n"
+        "X = re.compile(r'搜索间隔 (\\d+) 秒')\n"
+    )
+    _n_hit = sum(1 for n in ast.walk(_probe)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == "compile" and n.args
+                 and isinstance(n.args[0], ast.Constant)
+                 and isinstance(n.args[0].value, str)
+                 and "间隔" in n.args[0].value)
+    if _n_hit == 1:
+        ok("扫描器自检：新写的一处「搜索间隔」正则能被抓出来")
+    else:
+        bad(f"扫描器自检失败：合成样本命中 {_n_hit} 处，应为 1 —— 上面的「0 个新位置」不可信")
+
+
     print("\n" + "=" * 62)
     print(f"通过 {OK} · 失败 {BAD}")
     if BAD:

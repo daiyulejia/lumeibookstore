@@ -649,6 +649,65 @@ def main() -> int:
           "busy.example.com" in R.searchable_sites(),
           f"池里={sorted(R.searchable_sites())}")
 
+    # ---- 13b. 限速页的**第二种写法**：59 字节 JS 弹窗（2026-11-29 线上主线）----
+    # 为什么必须单独一组：13 组喂的是「两次搜索的间隔时间不得少于 30 秒」，
+    # 而短语表 `_BUSY_MARKERS` 恰好认得它 —— 于是这条判据**从来不知道**
+    # 自己认不出另一种写法，测试连着绿了大半个月。
+    # 线上实测（11-29 本机）：`www.axxsw.net` 回的是 59 字节
+    #     <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
+    # 它不含「间隔时间」「两次搜索」，于是被判成「打开的不是搜索页」
+    # → `fail_shape` 涨到 348；又因为 `search_hit=34 > 0`（历史命中过），
+    # `_shape_dead` 的 `hit == 0` 门槛让它**永久免疫**，每轮搜索白打一个并发槽。
+    #
+    # 教训：判据的测试数据只覆盖一种写法，等于没测「判据窄不窄」。
+    js_busy = ('<script>alert("搜索间隔: 30 秒");'
+               'window.history.go(-1);</script>')
+    check("★ 59 字节的 JS 限速弹窗被认出来（别再当成「不是搜索页」）",
+          RS._looks_like_busy_page(js_busy), repr(js_busy))
+    check("反例：正常搜索页**不许**被认成限速页",
+          not RS._looks_like_busy_page(SEARCH_PAGE))
+    check("反例：只有导航、真空结果的页**不许**被认成限速页",
+          not RS._looks_like_busy_page(NAV_ONLY_PAGE))
+    check("反例：空 HTML 不当限速页（fetch 没拿到内容另算）",
+          not RS._looks_like_busy_page(""))
+
+    R.note_site("jslock.example.com", ok=True, search_tpl="/?s={kw}")
+    R.flush()
+    _util = __import__("app.utils", fromlist=["utils"])
+    _util.cooldown_clear()
+    RS.fetch_text = lambda url, **kw: (js_busy, url)
+    try:
+        RS.RegistrySource()._search_one(
+            "jslock.example.com", {"search_tpl": "/?s={kw}"}, "不存在的书")
+        _jl = R.known_site("jslock.example.com")
+        _cd = _util.cooldowns()
+    finally:
+        RS.fetch_text = real_fetch
+        _util.cooldown_clear()
+
+    check("★ JS 限速页一分形态失败都不记（否则连搜三本书就判死）",
+          int(_jl.get("search_shape") or 0) == 0, f"shape={_jl.get('search_shape')}")
+    check("★ 它记进了 search_busy（原来这条路只有一行 debug，线上查不出来）",
+          int(_jl.get("search_busy") or 0) >= 1,
+          f"busy={_jl.get('search_busy')}")
+    check("★ 站方要求的 30 秒真的被遵守（该域名进了本地冷却）",
+          "jslock.example.com" in _cd and _cd["jslock.example.com"] >= 25,
+          f"冷却={_cd}")
+
+    # `_order_sites`：被限速的轮次要扣掉，否则它永远排在最前面、
+    # 每轮第一个被问、每轮只回一张限速页。
+    _ordered = RS._order_sites([
+        ("spam.example.com", {"ok": 60, "search_busy": 60}),   # 有效 0
+        ("fine.example.com", {"ok": 8}),                       # 有效 8
+        ("mid.example.com", {"ok": 12, "search_busy": 4}),     # 有效 8
+    ])
+    _names = [h for h, _ in _ordered]
+    check("★ 被限速 60 次的站排到最后（它一条都没给过）",
+          _names[-1] == "spam.example.com", str(_names))
+    check("反例：没被限速的站不许被扣（fine 不该排到 mid 后面）",
+          _names[0] == "fine.example.com" and _names[1] == "mid.example.com",
+          str(_names))
+
     print("\n" + "=" * 62)
     print(f"通过 {OK} · 失败 {BAD}")
     print("=" * 62)

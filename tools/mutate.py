@@ -2001,12 +2001,54 @@ MUTATIONS: list[Mutation] = [
              REGSRC_TEST),
     Mutation("限速页", "判出限速却不收手（照旧往下记账，等于没判）",
              REGSRC,
-             '            logger.debug("自有来源 %s 疑似限速页（关键词=%s），本次不记账",\n'
-             "                         host, keyword)\n"
+             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))\n"
              "            return []",
-             '            logger.debug("自有来源 %s 疑似限速页（关键词=%s），本次不记账",\n'
-             "                         host, keyword)",
+             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))",
              REGSRC_TEST),
+    # 2026-11-29 线上主线：`www.axxsw.net` 回的是 59 字节的
+    #   <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
+    # 而实搜这条路的判据是**另写的一份短语表**（认「间隔时间」「两次搜索」），
+    # 认不出「搜索间隔」→ 记成 FAIL_SHAPE（fail_shape=348）→ 又因 hit=34>0
+    # 永不判死。同一个「站方要求间隔」全仓有三份实现，这里是第三份。
+    # 三条突变分别打：判据没接唯一实现 / 限速不计账 / 不按要求的间隔退避。
+    Mutation("限速页", "判据不接唯一实现（回去用那份认不出「搜索间隔」的短语表）",
+             REGSRC,
+             "    if sitelearn.throttle_wait(html):\n        return True",
+             "    if False:\n        return True",
+             REGSRC_TEST),
+    Mutation("限速页", "限速页不记账（线上只剩一行 debug，复盘查不出白打了多少次）",
+             REGSRC,
+             "            registry.note_search_busy(host)\n",
+             "",
+             REGSRC_TEST),
+    Mutation("限速页", "站方说了「隔 30 秒」，我们照旧立刻再撞",
+             REGSRC,
+             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))\n",
+             "",
+             REGSRC_TEST),
+    Mutation("限速页", "扇出排序不扣被限速的轮次（它凭历史 ok 永远排最前、永远白打）",
+             REGSRC,
+             "        key=lambda kv: (-max(0, int(kv[1].get(\"ok\", 0))\n"
+             "                             - registry.busy_count(kv[1])), kv[0]),",
+             "        key=lambda kv: (-int(kv[1].get(\"ok\", 0)), kv[0]),",
+             REGSRC_TEST),
+    # 以下是「判据只许一份」那道闸门（tools/test_search_ledger.py §7）自己的牙。
+    # 没有这两条，§7 的「只在 2 个已登记位置」可能只是"它什么都不看"。
+    Mutation("限速页", "实搜判据彻底脱离唯一实现（只剩白名单）",
+             REGSRC,
+             "    if sitelearn.throttle_wait(html):\n"
+             "        return True\n"
+             "    low = html.lower()\n"
+             "    return any(m in low for m in _BUSY_MARKERS)",
+             "    low = html.lower()\n"
+             "    return any(m in low for m in _BUSY_MARKERS)",
+             LEDGER_TEST),
+    Mutation("限速页", "又手写第四份「搜索间隔」正则（闸门必须抓出来）",
+             REGSRC,
+             "_BUSY_MARKERS = (",
+             "_FOURTH = re.compile(r\"搜索间隔 (\\\\d+) 秒\")\n"
+             "_BUSY_MARKERS = (",
+             LEDGER_TEST),
 
     # ---------------- 冷掉的账也要记得（2026-10-26 复盘）------
     # ⚠ 线上实测（三天，每次 ship 之后都倒退）：

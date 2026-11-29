@@ -1230,6 +1230,45 @@ def note_search_result(host: str, *, hits: int, raw: int,
         _maybe_save()
 
 
+def note_search_busy(host: str) -> None:
+    """记一次「这个站回了限速页 / 要求搜索间隔」。
+
+    为什么单独一格、不并进 `fail`（2026-11-29 线上实证）：
+      `www.axxsw.net` 的搜索页回的是 **59 字节**的
+          <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
+      这不是站的失败，是我们 30 秒内问了它两次。并进 `fail` 会让
+      `is_healthy` 的 `down > ok*2` 把活站判死（11-16 栽过一次，
+      那次把"我们自己限流"记成"源挂了"，处置正好相反）；
+      完全不记又会让"这个站每轮搜索都白打一个并发槽"永远查不出来 ——
+      原来这条路径只有一行 `logger.debug`，而线上日志级别是 INFO。
+
+    它**不参与** `search_shape`（那是"模板坏了"），也不参与 `fail`。
+    唯一的读者是扇出排序（见 `busy_count`）。
+    """
+    host = (host or "").strip().lower()
+    if not host:
+        return
+    with _lock:
+        db = _load()
+        cur = db["sites"].setdefault(host, {})
+        cur["search_busy"] = int(cur.get("search_busy") or 0) + 1
+        cur["search_busy_at"] = _now()
+        cur["updated"] = _now()
+        global _dirty
+        _dirty = True
+        _maybe_save()
+
+
+def busy_count(site: dict) -> int:
+    """这个站累计「回了限速页」几次（0 = 从没被限速）。
+
+    唯一读者是扇出排序（`sources/registry_source.py`）：被限速越多的站
+    越该往后排 —— 它没坏，只是不适合在每一轮搜索里第一个被问。
+    排在后面 ≠ 不搜它：预算够就照样会轮到它。
+    """
+    return int((site or {}).get("search_busy") or 0)
+
+
 def note_search_fail(host: str, *, reason: str = "") -> None:
     """记一次「这个站学不出搜索接口」。
 
