@@ -537,3 +537,21 @@
 - 日报 `docs/search-review/2026-11-28.md`。欠账：① 核实/抽样墙钟；② 复核名额被词典站占；
   ③ 第二问不校验相关性（第 4 次证据）；④ 百度反爬；⑤ 实例 17 天不可达。
 
+## 2026-11-29（第三十跑）
+- 线上**第 18 天不可达**（22/80/443/8000 全 TimeoutError、ICMP 4/4 丢、ssh 22 超时）
+  → 写「**没有数据可判**」；本地 app.log 停在 11-28 20:51 → 今天零真实搜索。
+- 真机 18 本：17 本可读，唯一 0 条《置身事内》（第 5 次复核，判定不变）。
+- 主线（不在「0 条名单」里，在账本上）：**限速页被判成「模板坏了」，且 hit>0 让它永久免疫**。
+  `www.axxsw.net` 回 59 字节 `<script>alert("搜索间隔: 30 秒")…`，
+  实搜判据是短语白名单（认「间隔时间」不认「搜索间隔」）→ 记 `FAIL_SHAPE`（fail_shape=348）；
+  `_shape_dead` 要求 `search_hit==0`，它历史命中 34 次 → 永不判死、每轮白占并发槽，
+  而这条路只有 `logger.debug`，348 次白打零日志。
+- 根因形态：**同一件事三份手写**（sitelearn 认 / adapter 认 / 实搜 `_BUSY_MARKERS` 不认），
+  且唯一那块测试喂的正是白名单认得的长文案 → 判据的窄从没被测到。
+- 修：判据收敛到 `sitelearn.throttle_wait`；命中 → INFO 点名 + `note_search_busy`；
+  `mark_blocked(N+1)` 真退避；抽出 `_order_sites` 按 `ok-busy` 排（沉底不排除）。
+  测试 §13b(10 条) + ledger §7（判据只许一份 + AST 扫第四份 + 自检）。
+- 反证 mutate 限速页 **9/9 全抓**、源码逐字节还原；`ship --only-test` 全绿 **1943.3s**；
+  commit `049c123` 已推送。**未部署**（实例不可达），线上仍 `6adaf5a`。
+- 日报 `docs/search-review/2026-11-29.md`。欠账：① 实例 18 天不可达；② adapter 那份未收敛；
+  ③ `_shape_dead` 仍要求 `hit==0`；④ `_looks_like_empty_result` 对有书链接的页也回 True。
