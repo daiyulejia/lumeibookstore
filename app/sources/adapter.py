@@ -36,7 +36,7 @@ from typing import Callable, Optional
 from urllib.parse import quote, urljoin, urlparse
 
 from ..utils import clean_text, fetch_text, normalize_title
-from .. import webfetch
+from .. import sitelearn, webfetch
 from .base import check_content_quality, page_mark, strip_page_mark, tidy_content
 
 logger = logging.getLogger("novel.adapt")
@@ -617,10 +617,10 @@ def _book_title_of(html: str) -> str:
     return ""
 
 
-#: 站方限速的话术。踩过一次，别再删那个 `[】\]）)]?` —— 少写收括号时
-#: 这个正则**不报错、只是永远匹配不上**，于是限速页被当成"这个站搜不到这本书"。
-_SEARCH_COOLDOWN_RE = re.compile(
-    r"搜索间隔\s*[【\[（(]?\s*(\d{1,3})\s*[】\]）)]?\s*秒")
+#: 学站适配肯为限速**等**几秒。判据不在这里（见 `_search_cooldown`），
+#: 这里只是策略：适配是同步跑的，站方说「隔 120 秒」我们不能真的睡两分钟，
+#: 超过这个数就当"这次适配失败"，交给下一轮。
+_SEARCH_COOLDOWN_MAX = 20
 
 
 def _search_cooldown(html: str) -> int:
@@ -630,14 +630,18 @@ def _search_cooldown(html: str) -> int:
     很容易撞上站里的搜索限速；而限速页是 HTTP 200、还带着一屏分类导航，
     看起来"像个正常的搜索结果页" —— 不识别它，就会拿分类页当搜索结果，
     推导出一份**看似成功、实际完全不对**的配置。
+
+    ⚠ 2026-11-30：这里原来有自己的一份正则（`_SEARCH_COOLDOWN_RE`），
+      和 `sitelearn._THROTTLE_RES` 的**盲区不在同一处** —— 它认方括号
+      不认冒号（`搜索间隔: 30 秒` 是 axxsw 的原话，它匹配不上），而后者反过来。
+      同一个问题两份判据，答案取决于你走的是哪条路，这是 11-29 那笔
+      （实搜那份认不出、白打 348 次）的同一母题第四份。现在判据只有一份，
+      这里只保留**策略**（最多等几秒）。
     """
-    m = _SEARCH_COOLDOWN_RE.search(html or "")
-    if not m:
+    n = sitelearn.throttle_wait(html)
+    if n <= 0:
         return 0
-    try:
-        return max(1, min(int(m.group(1)), 20))
-    except ValueError:
-        return 0
+    return max(1, min(n, _SEARCH_COOLDOWN_MAX))
 
 
 def _search_fetch(url: str, data: Optional[dict], *, tries: int = 3) -> tuple[str, str]:

@@ -694,6 +694,41 @@ def main() -> int:
           "jslock.example.com" in _cd and _cd["jslock.example.com"] >= 25,
           f"冷却={_cd}")
 
+    # ---- 13c. 第三种写法：**只说"慢了"、不写秒数**（2026-11-30）----
+    # 为什么需要这一组：13 组喂的是「间隔时间不得少于 30 秒」——
+    # 2026-11-30 起这句话已被唯一实现（`sitelearn.throttle_wait`）直接认出，
+    # 于是"把 `间隔时间` 从短语表里删掉"这个突变**不红了**：
+    # 短语表在这一例上变成了死代码。它真正还活着的职责只剩一件事 ——
+    # 认那些**没写秒数**的限速话术（"访问过于频繁""请稍后再试"）。
+    # 不喂一条这样的页，就等于放任"短语表整张删掉也没人发现"。
+    phrase_busy = ("<html><head><title>提示</title></head><body>"
+                   "<div>您的访问过于频繁，请稍后再试</div></body></html>")
+    check("★ 只说「访问过于频繁」、不写秒数，也算限速",
+          RS._looks_like_busy_page(phrase_busy), repr(phrase_busy))
+    check("反向：没有限速话术的真空结果页**不算**",
+          not RS._looks_like_busy_page(NAV_ONLY_PAGE))
+
+    R.note_site("slow.example.com", ok=True, search_tpl="/?s={kw}")
+    R.flush()
+    _util2 = __import__("app.utils", fromlist=["utils"])
+    _util2.cooldown_clear()
+    RS.fetch_text = lambda url, **kw: (phrase_busy, url)
+    try:
+        RS.RegistrySource()._search_one(
+            "slow.example.com", {"search_tpl": "/?s={kw}"}, "不存在的书")
+        _sw = R.known_site("slow.example.com")
+        _cd2 = _util2.cooldowns()
+    finally:
+        RS.fetch_text = real_fetch
+        _util2.cooldown_clear()
+    check("★ 不写秒数也要按默认档退避（不是立刻再撞）",
+          "slow.example.com" in _cd2 and _cd2["slow.example.com"] >= 5,
+          f"冷却={_cd2}")
+    check("★ 并且一分形态失败都不记（它仍是活站）",
+          int(_sw.get("search_shape") or 0) == 0
+          and int(_sw.get("search_miss") or 0) == 0,
+          f"shape={_sw.get('search_shape')} miss={_sw.get('search_miss')}")
+
     # `_order_sites`：被限速的轮次要扣掉，否则它永远排在最前面、
     # 每轮第一个被问、每轮只回一张限速页。
     _ordered = RS._order_sites([

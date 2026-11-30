@@ -303,11 +303,13 @@ def _run() -> int:
     # `fail_shape` 涨到 348；又因为 `search_hit=34 > 0`，`_shape_dead` 的
     # `hit == 0` 门槛让它**永久免疫**，每轮搜索白打一个并发槽。
     #
-    # 闸门：凡新增的「间隔 + 秒」正则判据，必须在白名单里写明理由 ——
-    # 第四份出现时这里会红。白名单本身就是复盘材料（同 §6 的做法）。
-    allowed_judge = {
+    # 2026-11-30：把 adapter 那份也收进唯一实现。查的时候发现两份判据的
+    # **盲区不在同一处** —— adapter 认 `搜索间隔【5】秒` 不认 `搜索间隔: 30 秒`，
+    # sitelearn 反过来。也就是说"这个站算不算限速"取决于走的是哪条代码路径，
+    # 这是比"少一份"更糟的形态。合并后 `_THROTTLE_RES` 必须覆盖两边全部话术。
+    # 白名单因此空了 —— 以后新增任何一处「间隔 + 秒」正则都会红（不用改白名单）。
+    allowed_judge: dict[str, str] = {
         "app/sitelearn.py": "唯一实现 throttle_wait()，其他人必须调它",
-        "app/sources/adapter.py": "历史遗留（学站适配取秒数，20s 上限），待收敛到 throttle_wait",
     }
     found_judge: dict[str, list[int]] = {}
     for _p in sorted((ROOT / "app").rglob("*.py")):
@@ -350,6 +352,22 @@ def _run() -> int:
     else:
         bad("`_looks_like_busy_page` 没调 sitelearn.throttle_wait —— "
             "它又变成一份独立判据了，认不出「搜索间隔 N 秒」只是时间问题")
+    # ⚠ 2026-11-30：学站适配这条路径同样要钉住（`adapter._search_cooldown`）。
+    #   只删掉它的正则、不留这道断言的话，下次有人"图省事"再写一行
+    #   `re.search("搜索间隔…", html)` 就又分叉了 —— 而分叉的代价是
+    #   「这个站算不算限速」取决于走哪条路（今天查出来的形态）。
+    _ad_src = (ROOT / "app" / "sources" / "adapter.py").read_text(encoding="utf-8")
+    _ad_fn = next((n for n in ast.walk(ast.parse(_ad_src))
+                   if isinstance(n, ast.FunctionDef) and n.name == "_search_cooldown"),
+                  None)
+    if _ad_fn is not None and any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "throttle_wait"
+            for n in ast.walk(_ad_fn)):
+        ok("`adapter._search_cooldown` 也调用唯一实现（判据一份、策略各自）")
+    else:
+        bad("`adapter._search_cooldown` 没调 sitelearn.throttle_wait —— "
+            "学站适配会继续用它自己那份窄判据（认不出「搜索间隔: 30 秒」）")
     # 扫描器自检：喂一段合成源码，必须是"能抓"的
     _probe = ast.parse(
         "import re\n"

@@ -72,6 +72,9 @@ SOURCES_JS = ROOT / "app" / "static" / "js" / "sources.js"
 # 自有来源搜索链路（学到的模板 → 真的能搜出书）
 REGSRC = ROOT / "app" / "sources" / "registry_source.py"
 SITELEARN = ROOT / "app" / "sitelearn.py"
+# 学站适配（新站推导搜索模板）。2026-11-30：它原来自带一份「搜索间隔」判据，
+# 盲区和 sitelearn 那份**不在同一处**（它认方括号不认冒号）。
+ADAPTER = ROOT / "app" / "sources" / "adapter.py"
 # 引擎的"断开收手"记账 —— 2026-10-15 纳入反证。
 # ⚠ 失败方式：`aborted` 只由**采样**一个阶段回答，断开落在扇出/探测/联网
 #   阶段时收手明明发生了却报 False。它不报错，只是让真机断连测试
@@ -230,10 +233,17 @@ MUTATIONS: list[Mutation] = [
              "_subst_min = 3",
              "_subst_min = 99",
              TOC_TEST),
-    Mutation("toc", "搜索限速正则少写收括号（历史 bug：永匹配不上）",
-             ADAP,
-             r"[【\[（(]?\s*(\d{1,3})\s*[】\]）)]?\s*秒",
-             r"[【\[（(]?\s*(\d{1,3})\s*秒",
+    # ⚠ 2026-11-30：这一条**已退休**（原来打的是 `adapter._SEARCH_COOLDOWN_RE`
+    #   少写收括号）。那份正则已经不在了 —— 学站适配改成调
+    #   `sitelearn.throttle_wait()`，同一个语义（"收括号必须可选匹配"）由
+    #   `[限速判据] 唯一实现丢了方括号写法` 覆盖，留着这条只会变成脱节噪声。
+    #   注意：这不是"靶点找不到就删"，是"靶点搬家了、新家已有等价靶点"——
+    #   原用例（tools/test_toc_full.py G 段的反证 G1）仍然保留，它验的是那个
+    #   正则写法本身的性质，不依赖它挂在哪个模块。
+    Mutation("toc", "「搜索间隔」正则少写收括号（历史 bug：永匹配不上）",
+             SITELEARN,
+             r"[^0-9]{0,8}(\d{1,3})\s*[】\]）)]?\s*秒",
+             r"[^0-9]{0,8}(\d{1,3})\s*秒",
              TOC_TEST),
     Mutation("toc", "`page_url` 不剥已有的 `_N`（从续页拼出 `_1_2`）",
              BASE,
@@ -1994,10 +2004,11 @@ MUTATIONS: list[Mutation] = [
              "        if (not items) and (not empty_page) and _looks_like_busy_page(html):",
              "        if False:",
              REGSRC_TEST),
-    Mutation("限速页", "限速词表只剩一半（「间隔时间」这类不认）",
+    Mutation("限速页", "限速词表只剩「间隔时间」（没写秒数的话术全漏 —— 13c 组）",
              REGSRC,
-             '    "间隔时间", "两次搜索", "请稍后", "稍后再试", "秒后重试", "秒后再",',
-             '    "请稍后", "稍后再试", "秒后重试", "秒后再",',
+             '    "间隔时间", "两次搜索", "请稍后", "稍后再试", "秒后重试", "秒后再",\n'
+             '    "访问过于频繁", "请求过于频繁", "操作过于频繁", "搜索过于频繁",\n',
+             '    "间隔时间",\n',
              REGSRC_TEST),
     Mutation("限速页", "判出限速却不收手（照旧往下记账，等于没判）",
              REGSRC,
@@ -2049,6 +2060,40 @@ MUTATIONS: list[Mutation] = [
              "_FOURTH = re.compile(r\"搜索间隔 (\\\\d+) 秒\")\n"
              "_BUSY_MARKERS = (",
              LEDGER_TEST),
+
+    # ---------- 同一件事的第二份副本 + 「限速页都很短」这个假设（2026-11-30）---------
+    # 今天查出来的形态：两份判据的**盲区不在同一处** ——
+    #   adapter 那份（`搜索间隔\s*[【…]?(\d+)`）认 `搜索间隔【5】秒`、**不认**
+    #   `搜索间隔: 30 秒`（冒号不是空白）；sitelearn 那份反过来。
+    # 于是"这个站算不算限速"取决于走的是哪条代码路径。合并成一份之后，
+    # 唯一那份必须覆盖两边的话术，否则"合并"等于"窄的赢了"。
+    # 第二件事：长度守卫 `len(html) > 4000` 把**整页给出提示**的站全放过去
+    # （zxs8 夹具：HTML 5217 字节、可见文字 1031 字）—— 而它是唯一有夹具的一例。
+    Mutation("限速判据", "学站适配不调唯一实现（回去用它那份不认冒号的正则）",
+             ADAPTER,
+             "    n = sitelearn.throttle_wait(html)",
+             "    n = 0",
+             TOC_TEST),
+    Mutation("限速判据", "适配的封顶策略失效（站方说 30 秒就真睡 30 秒）",
+             ADAPTER,
+             "    return max(1, min(n, _SEARCH_COOLDOWN_MAX))",
+             "    return max(1, min(n, 120))",
+             TOC_TEST),
+    Mutation("限速判据", "唯一实现丢了方括号写法（zxs8 的原话认不出）",
+             SITELEARN,
+             r'    re.compile(r"(?:搜索|查询|请求)\s*的?\s*间隔[^0-9]{0,8}(\d{1,3})\s*[】\]）)]?\s*秒"),',
+             r'    re.compile(r"(?:搜索|查询|请求)\s*的?\s*间隔[^0-9]{0,8}(\d{1,3})\s*秒"),',
+             TOC_TEST),
+    Mutation("限速判据", "唯一实现不认「两次搜索的间隔时间…」（杰奇整句）",
+             SITELEARN,
+             r'(?:搜索|查询|请求)\s*的?\s*间隔[^0-9]{0,8}',
+             r'(?:搜索|查询|请求)\s*间隔[^0-9]{0,8}',
+             REVERIFY_TEST),
+    Mutation("限速判据", "长度守卫退回按 HTML 体积（整页提示的站全被放过）",
+             SITELEARN,
+             '    if len(_TAG_RE.sub("", text)) > _VISIBLE_MAX:',
+             "    if len(text) > _VISIBLE_MAX:",
+             REVERIFY_TEST),
 
     # ---------------- 冷掉的账也要记得（2026-10-26 复盘）------
     # ⚠ 线上实测（三天，每次 ship 之后都倒退）：
@@ -2467,9 +2512,9 @@ MUTATIONS: list[Mutation] = [
     Mutation("复核终点", "限速页不再被认出来（回到「请求失败」→ 永远判不出真假）",
              SITELEARN,
              '    text = html or ""\n'
-             "    if len(text) > 4000:",
+             '    if len(_TAG_RE.sub("", text)) > _VISIBLE_MAX:',
              '    text = ""\n'
-             "    if len(text) > 4000:",
+             '    if len(_TAG_RE.sub("", text)) > _VISIBLE_MAX:',
              REVERIFY_TEST),
     Mutation("复核终点", "限速混进「没结论」（等一等就有答案的站被推向撤模板）",
              SITELEARN,

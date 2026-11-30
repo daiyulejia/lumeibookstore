@@ -886,6 +886,11 @@ def _looks_like_busy_page(html: str) -> bool:
         · 本函数原来的短语表 —— **认不出**（实搜用）
       任何一份落后，就会把"我们打太快"记成"站坏了"，处置正好相反。
       所以这里改成调用唯一实现，短语表只留作「没写秒数的限速话术」兜底。
+
+      2026-11-30 补记：学站适配那份也已经收进 `sitelearn.throttle_wait()`
+      （它的盲区和这里**不在同一处** —— 它认方括号不认冒号，反过来这里
+      认冒号不认方括号）。现在全仓只剩 `_THROTTLE_RES` 一份判据，
+      由 `tools/test_search_ledger.py` §7 用 AST 钉住：谁再手写一份就红。
     """
     if not html:
         return False

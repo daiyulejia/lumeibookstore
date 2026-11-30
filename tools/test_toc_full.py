@@ -391,6 +391,16 @@ def main() -> int:
           str(A._search_cooldown(COOL)))
     check("无括号的写法也认：`搜索间隔 10 秒` → 10",
           A._search_cooldown("搜索间隔 10 秒，请稍后再试") == 10)
+    # ⚠ 2026-11-30：这两条钉住「判据一份、策略各自」。
+    #   ① 冒号写法（axxsw 的原话）原来 adapter 自己那份正则**认不出** ——
+    #      它只有 `搜索间隔\s*[【…]?` 一条路，冒号不是空白；
+    #   ② 判出 30 秒时适配只肯等 20 秒（它同步跑，睡两分钟等于把这轮废掉），
+    #      所以答案必须是 20 而不是 30 —— 判据与策略分开才允许这样。
+    check("冒号写法也要认：`搜索间隔: 30 秒` → 20（判据 30、适配封顶 20）",
+          A._search_cooldown('<script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>') == 20,
+          str(A._search_cooldown('<script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>')))
+    check("杰奇整句也认：`间隔时间不得少于 30 秒` → 20",
+          A._search_cooldown("错误原因：对不起，两次搜索的间隔时间不得少于 30 秒") == 20)
     check("限速页**不算**有效搜索结果页（否则会拿分类导航当书）",
           A._looks_like_search_result(COOL, "我们猫猫不能听这些") is False)
     print("── 反证 G1：钉住那个「只写了开括号」的历史 bug ──")
