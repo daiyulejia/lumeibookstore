@@ -61,6 +61,9 @@ class _Scheduler:
         # （见 run_once 里那段注释）。
         self.last_pending: int = 0
         self.last_pending_kinds: list[str] = []
+        # 「页面抓到了但解析 0 条」的来源名单 —— 既不是成功也不是失败，
+        # 只靠 `last_ok/last_failed` 永远看不见它（见 ranks.YIELD_DEAD）。
+        self.last_zero_yield: list[dict[str, Any]] = []
         self.last_error: str = ""
 
     # -- 运行 ---------------------------------------------------------------
@@ -129,8 +132,16 @@ class _Scheduler:
             pend_part = (f" / 没跑完 {self.last_pending}"
                          f"（{'、'.join(self.last_pending_kinds)}）"
                          if self.last_pending else "")
+            # 「成功 N / 失败 0」会盖住第三种结局：**页面抓到了、但一条也没解析出来**
+            # （站点改版）。384g 就这么静默死了 170 轮、845 行零产出，
+            # 而每轮收尾都写"成功 7 / 失败 0"。这一格补上它就藏不住。
+            zy = rep.get("zero_yield") or []
+            self.last_zero_yield = zy
+            names_zy = "、".join(
+                "%s×%d分钟" % (d.get("key"), d.get("minutes")) for d in zy)
+            zy_part = f" / 零产出源 {len(zy)}（{names_zy}）" if zy else ""
             print(f"  [sched] 榜单刷新完成：成功 {rep['ok']} / 失败 {rep['failed']}"
-                  f"{pend_part}，耗时 {rep['elapsed']}s", flush=True)
+                  f"{pend_part}{zy_part}，耗时 {rep['elapsed']}s", flush=True)
             return rep
         except Exception as e:  # noqa: BLE001
             with self._lock:
@@ -188,6 +199,9 @@ class _Scheduler:
                 # 一旦没人看就永远是「成功 N / 失败 0」。
                 "last_pending": self.last_pending,
                 "last_pending_kinds": list(self.last_pending_kinds),
+                # 0 条不等于"没抓到"：站点改版后页面照常有 200，解析却是空的。
+                # 这一格就是那种情况的唯一出口。
+                "last_zero_yield": list(self.last_zero_yield),
                 "last_elapsed": (self.last_result or {}).get("elapsed"),
                 "last_error": self.last_error,
             }

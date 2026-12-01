@@ -548,6 +548,39 @@ MUTATIONS: list[Mutation] = [
              "const HUE = { allvisit: 22, allvote: 350",
              RANKS_TEST),
 
+    # ------------- 榜单来源「抓到了」≠「抓到了东西」（tools/test_ranks.py U 组）------
+    # 2026-12-01：384g.com 整站改版后解析恒为 0 条，而 `_note_ok()` 在解析前
+    # 就按 HTTP 200 把它记成健康 → 170 轮 845 行零产出、收尾账永远是
+    # 「成功 7 / 失败 0」、页脚永远写「综合 4 个站」。
+    # 这一组钉的是"这笔账记在哪儿、门槛多少、怎么回来、怎么落盘"。
+    Mutation("ranksyield", "产出账改记「HTTP 有没有拿到」（= 今天这个 bug 本身）",
+             RANKS,
+             '    _note_yield(src["key"], kind, len(items))',
+             '    _note_yield(src["key"], kind, 1 if html else 0)',
+             RANKS_TEST),
+    Mutation("ranksyield", "零产出门槛拔到 99999 分钟（永远判不出「长期」）",
+             RANKS,
+             "YIELD_DEAD_MIN = 90.0",
+             "YIELD_DEAD_MIN = 99999.0",
+             RANKS_TEST),
+    Mutation("ranksyield", "出条也不清零点（只进不出，源永远回不来）",
+             RANKS,
+             '        if n > 0:\n            rec["since"] = 0.0',
+             '        if n > 0:\n            rec["since"] = rec["since"] or now',
+             RANKS_TEST),
+    Mutation("ranksyield", "有效来源不看零产出（页脚继续把死源当卖点）",
+             RANKS,
+             '    return [s["display"] for s in _SOURCES\n'
+             '            if kind in s["kinds"] and s["key"] not in dead]',
+             '    return [s["display"] for s in _SOURCES\n'
+             '            if kind in s["kinds"]]',
+             RANKS_TEST),
+    Mutation("ranksyield", "产出账不落盘（每次重启 streak 清零，门槛永远攒不够）",
+             RANKS,
+             '            payload[_YIELD_KEY] = {k: dict(v) for k, v in _YIELD.items()}',
+             '            payload[_YIELD_KEY] = {}',
+             RANKS_TEST),
+
     # ------------- 非小说站拦截（tools/test_offtopic.py）--------------
     # ⚠ 这一组之前**一条反证都没有**（漏项）。它的失败方式全是静默的：
     #   漫画/音乐站混在候选池里、轻小说站被误清掉、判据能匹配空串 ——

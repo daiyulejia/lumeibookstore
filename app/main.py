@@ -827,13 +827,14 @@ async def ranks_get(kind: str = "allvisit"):
     label = next((d["label"] for d in _rk.kinds() if d["kind"] == kind), kind)
     desc = next((d["desc"] for d in _rk.kinds() if d["kind"] == kind), "")
     st = _rk.cache_status().get("kinds", {}).get(kind, {})
-    # 这一类榜单**声明**要去哪几个站点抓。给界面说"综合 N 个站点"用。
+    # 这一类榜单**有效**来源（给界面说"综合 N 个站点"用）。
     #
-    # ⚠ 用声明而不是"从 items 里数 distinct(source)"：某站今天抽风没抓到，
-    #   数出来会变成"来自 3 个站点" —— 那是降级，不是设计，界面上说出来
-    #   等于把故障当卖点。真实抓到的几个站，items 里每条都带着 source_display，
-    #   用户自己就能看见。
-    srcs = _rk.sources_for(kind)
+    # ⚠ 用「声明 - 长期零产出」而不是"从 items 里数 distinct(source)"：
+    #   后者随抽风抖动 —— 某站今天抖一下页脚就少一个，那是降级，不是设计。
+    #   但也不能只看声明：384g.com 整站改版后**连续 170 轮**解析 0 条，
+    #   页脚还写着"4 个站"，等于把死源当卖点（2026-12-01 实测 845 行零产出）。
+    #   门槛是「连续 3 轮」，抖一两次不会掉出来；出条即自动回来。
+    srcs = _rk.sources_effective(kind)
     return {
         "ok": True,
         "kind": kind,
@@ -841,6 +842,10 @@ async def ranks_get(kind: str = "allvisit"):
         "desc": desc,
         "count": len(items),
         "sources": srcs,
+        # 声明（该去哪几个站）单独给一份：`sources` 少了谁，就是谁长期零产出。
+        # 两者不等时 `dead_sources` 会点名，前端不必自己算差集。
+        "declared_sources": _rk.sources_for(kind),
+        "dead_sources": st.get("dead") or [],
         "items": items,
         # 缓存新鲜度：界面据此刻画「x 分钟前更新」，比假装实时诚实。
         "age": st.get("age"),

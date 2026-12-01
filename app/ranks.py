@@ -101,7 +101,10 @@ from typing import Any, Optional
 # 同域限速、指数退避重试。自己再写一套只会两边不一致。
 from .sourcehealth import HEALTH
 from .errors import is_local_cooldown
+from .logging_setup import get_logger, log_event
 from .utils import fast_mode, fetch_text
+
+_log = get_logger("novel.ranks")
 
 # 缓存落盘的位置。为什么要落盘：进程一重启内存缓存就没了，
 # 而「榜单」是那种**没人点也该是热的**东西 —— 用户打开发现页
@@ -709,13 +712,30 @@ _SOURCES: list[dict[str, Any]] = [
 
 
 def sources_for(kind: str) -> list[str]:
-    """某一类榜单会去哪些站点抓（返回**展示名**，给界面用）。
+    """某一类榜单**声明**会去哪些站点抓（返回展示名）。
 
-    界面上「综合 N 个站点」这句话就是靠它算的 —— 而且必须是**声明**
-    而不是"从结果里数"：结果里数出来的话，某站今天抽风没抓到，
-    界面就会说"来自 3 个站点"，但那其实是**降级**，不是设计。
+    这是"该去哪几个站"，不是"这一轮谁真的出了条"。两者的区别见
+    `sources_effective()` 与 `cache_status()["kinds"][k]["got"]`。
     """
     return [s["display"] for s in _SOURCES if kind in s["kinds"]]
+
+
+def sources_effective(kind: str) -> list[str]:
+    """声明来源里**不处于长期零产出**的那些（返回展示名）。
+
+    ⚠ 为什么界面上「综合 N 个站点」要用它、而不是 `sources_for()`：
+      384g.com 整站改版后 `parse_384g()` 恒返回 0 条（实测 845 行、
+      170 轮无缝），而页脚一直写着「4 个站」—— 代码注释里那句
+      「页脚是多来源唯一的可见证据，写错了比不写更糟」说的就是这个。
+
+    ⚠ 为什么也不直接用 `got`（本轮实际出条的站）：它随抽风抖动，
+      某站今天抖一下页脚就少一个 → 那是**降级**，不是设计
+      （见 `main.py` 里 `/api/ranks` 那段注释）。这里的门槛是
+      「连续 `YIELD_DEAD` 轮」，抖动一两次不会掉出来。
+    """
+    dead = _zero_yield_keys()
+    return [s["display"] for s in _SOURCES
+            if kind in s["kinds"] and s["key"] not in dead]
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +753,54 @@ _MEMO_TTL = 180.0
 # 抓取中标记：同一个人连点两次不该触发两次抓取
 _inflight: set[str] = set()
 _loaded = False
+
+# ---------------------------------------------------------------------------
+# 来源产出账：**「抓到了」不等于「抓到了东西」**
+# ---------------------------------------------------------------------------
+# ⚠⚠ 这个账本修的是什么（2026-12-01 实测，不是推测）：
+#
+#   384g.com 整站改版了 —— 现在返回的是「新笔趣阁」那套模板（17KB、PWA、
+#   没有 `<table id="rankinglist">`），`parse_384g()` 恒返回 []。
+#   但 `_fetch_source()` 是在**解析之前**就 `_note_ok(src["key"])` 的
+#   （HTTP 200 就算这个站健康），于是：
+#     · 熔断器里它一直是"好站"（从没记过一次失败）；
+#     · 列表页每轮照样写「384g.com」这个来源；
+#     · 唯一的痕迹是 `print("解析出 0 条")` —— 而 print 进的是 uvicorn 的
+#       stdout（`logs/server-*.log`），`logs/app.log` 里一个字都没有。
+#   实测规模：**170 轮刷新 × 5 个类目 = 845 行「解析出 0 条」，零例外**，
+#   而每轮收尾账都写「成功 7 / 失败 0」。没有这条账，这个源可以死一年
+#   而看起来一切正常。
+#
+# 记账口径（三档，别混）：
+#   · `sources`（声明）     —— 这一类**该**去哪几个站。稳定，不随抖动变。
+#   · `sources_effective`   —— 声明 - **长期零产出**的站。界面「综合 N 个站点」用这个。
+#   · `got`（本轮实际）     —— 从 items 里数出来的。只在体检里看，不给界面用
+#                              （它随抽风抖动，说出来等于把故障当卖点）。
+#
+# ⚠ 「长期」= **连续零产出超过 `YIELD_DEAD_MIN` 分钟**。**不做永久拉黑**：源仍在抓，
+#   一旦出条立刻清零、自动回到有效来源里 —— 只进不出的判据
+#   （2026-11-17 `is_healthy`）已经栽过一次，这里不能再犯。
+#
+# ⚠⚠ 为什么按**时间**而不是按"连续 N 次"：第一版写成 `YIELD_DEAD = 3`（"连续 3 轮"），
+#   实测每刷新一轮 streak 涨 **5** —— 因为 384g 一个源供 5 个类目，每个类目各记
+#   一笔。于是"3 轮"实际是"3 次抓取"= 半轮就判死，而不同源供的类目数还不一样
+#   （luoxiaks 供 6 个）→ 同一个门槛对不同源含义不同。这正是本项目最高频的
+#   母题「一个词只许指一件事」（11-26/11-30 各栽一次）。改成记"从什么时候开始
+#   一条都没出"，单位只有一个：分钟。
+YIELD_DEAD_MIN = 90.0     # 连续零产出超过 90 分钟才算「长期」（≈3 轮刷新）
+_YIELD_KEY = "__yield__"  # 落盘时的保留键（旧版本读到会当未知 kind 跳过）
+# key -> {"since": 本轮连续零产出的起点(0=正在出条), "last": 上一次解析出的条数,
+#         "at": 最近一次记账时刻, "kind": 最近一次记在哪个类目上}
+_YIELD: dict[str, dict[str, Any]] = {}
+
+
+def _zero_minutes(rec: dict[str, Any], now: Optional[float] = None) -> float:
+    """这条记录已经连续零产出多少分钟（`since` 为 0 表示正在出条）。"""
+    since = float(rec.get("since") or 0.0)
+    if not since:
+        return 0.0
+    return max(0.0, ((now if now is not None else time.time()) - since) / 60.0)
+
 
 
 def _load_from_disk() -> None:
@@ -759,6 +827,17 @@ def _load_from_disk() -> None:
         ts = blk.get("ts")
         if isinstance(items, list) and items and isinstance(ts, (int, float)):
             _CACHE[kind] = (float(ts), [i for i in items if isinstance(i, dict)])
+    # 来源产出账也要跟着落盘/读回：进程重启一次就把 streak 清零的话，
+    # 「连续 3 轮零产出」永远攒不够 —— 而线上每天都会重启（ship 部署）。
+    ys = raw.get(_YIELD_KEY)
+    if isinstance(ys, dict):
+        for k, v in ys.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                _YIELD[k] = {"since": float(v.get("since") or 0.0),
+                             "last": int(v.get("last") or 0),
+                             "at": float(v.get("at") or 0.0),
+                             "kind": str(v.get("kind") or ""),
+                             "warn_at": float(v.get("warn_at") or 0.0)}
 
 
 def _save_to_disk() -> None:
@@ -766,11 +845,80 @@ def _save_to_disk() -> None:
     try:
         _DB.parent.mkdir(parents=True, exist_ok=True)
         payload = {k: {"ts": ts, "items": items} for k, (ts, items) in _CACHE.items()}
+        # 产出账用保留键 `__yield__`：`_load_from_disk` 会跳过所有不认识的
+        # kind，所以旧版本读到也不会炸（向后兼容）。
+        with _lock:
+            payload[_YIELD_KEY] = {k: dict(v) for k, v in _YIELD.items()}
         tmp = _DB.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, _DB)          # 原子替换，不会读到半个文件
     except Exception as e:  # noqa: BLE001
         print(f"  [ranks] 缓存落盘失败（不影响使用）：{e}", flush=True)
+
+
+def _note_yield(key: str, kind: str, n: int) -> None:
+    """记下「这个来源这次解析出几条」。`n` 必须是**解析后**的条数。
+
+    ⚠ 调用点必须在 `src["parser"](html, kind)` **之后**。放在这之前
+      （`_note_ok` 就在那儿）等于又在数"HTTP 是不是 200"——今天这个 bug
+      正是这么来的：页面 200、模板改版、解析 0 条，账本一路写"健康"。
+    """
+    now = time.time()
+    with _lock:
+        rec = _YIELD.setdefault(key, {"since": 0.0, "last": 0, "at": 0.0,
+                                      "kind": "", "warn_at": 0.0})
+        was_min = _zero_minutes(rec, now)
+        if n > 0:
+            rec["since"] = 0.0
+            rec["warn_at"] = 0.0
+        elif not float(rec.get("since") or 0.0):
+            rec["since"] = now          # 第一笔零产出：从这一刻开始数
+        rec["last"] = int(n)
+        rec["at"] = now
+        rec["kind"] = kind
+        now_min = _zero_minutes(rec, now)
+        warn_at = float(rec.get("warn_at") or 0.0)
+        # 「该不该喊」用**记过的分钟数**判，不用"刚刚越线"：
+        # 进程重启 / 手动改起点 / 第一次跑到就已经超线，这几种情况
+        # "越线那一刻"根本观测不到，而"还没喊过"永远成立。
+        should_warn = (now_min >= YIELD_DEAD_MIN
+                       and (warn_at <= 0 or now_min - warn_at >= 60))
+        if should_warn:
+            rec["warn_at"] = now_min
+
+    if n > 0:
+        # 复活也是要说的：不记的话"某天突然又出条了"没人知道，
+        # 也就没人去查当初为什么死。
+        if was_min >= YIELD_DEAD_MIN:
+            log_event(_log, "ranks.revive", 来源=key, 类目=kind, 条数=n,
+                      此前零产出分钟=int(was_min))
+        return
+    # 只在**超线后第一次**和之后每 60 分钟各说一次：每次抓取都喊会把日志刷满
+    # （384g 一个源一轮就 5 条），"第一次"才是需要人看见的那一条。
+    if should_warn:
+        log_event(_log, "ranks.blank", 来源=key, 类目=kind,
+                  零产出分钟=int(now_min), 门槛分钟=int(YIELD_DEAD_MIN),
+                  说明="页面抓取成功但解析出 0 条，疑似站点改版")
+
+
+def zero_yield_report() -> list[dict[str, Any]]:
+    """长期零产出的来源名单（给状态接口 / 收尾日志用）。"""
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    with _lock:
+        for key, rec in _YIELD.items():
+            mins = _zero_minutes(rec, now)
+            if mins >= YIELD_DEAD_MIN:
+                out.append({"key": key,
+                            "minutes": int(mins),
+                            "last": int(rec.get("last") or 0),
+                            "kind": str(rec.get("kind") or "")})
+    out.sort(key=lambda d: (-d["minutes"], d["key"]))
+    return out
+
+
+def _zero_yield_keys() -> set[str]:
+    return {d["key"] for d in zero_yield_report()}
 
 
 def cache_status() -> dict[str, Any]:
@@ -781,14 +929,21 @@ def cache_status() -> dict[str, Any]:
     _load_from_disk()
     now = time.time()
     out: dict[str, Any] = {"ttl": int(_TTL), "kinds": {}}
+    dead_keys = _zero_yield_keys()      # 取一次，别每类都抢一次锁
     for d in SUPPORTED:
         k = d["kind"]
         hit = _CACHE.get(k)
-        # `sources` 是**声明**（该去哪几个站），`got` 是**实际抓到的来源数**
-        # （从 items 里去重数出来的）。两个都留着 —— 数量对不上就说明
-        # 有站点在抽风，而这个差别在界面上表现为"榜单条目变少了"，
-        # 不主动记下来根本发现不了。
-        srcs = sources_for(k)
+        # 三个词，各指一件事（2026-12-01 定的，别再混）：
+        #   · `declared` —— 这一类**该**去哪几个站（稳定，不随抖动变）
+        #   · `sources`  —— declared 去掉**长期零产出**的（界面「综合 N 个站」用）
+        #   · `got`      —— 这一份缓存里**实际**出过条的（体检用，随抽风抖动）
+        # `got` 和 `sources` 数量对不上通常只是抽风；但 `declared` 与
+        # `sources` 对不上 = 有源已经连续多轮零产出了，那是"改版"，不是抖动。
+        declared = sources_for(k)
+        srcs = [s["display"] for s in _SOURCES
+                if k in s["kinds"] and s["key"] not in dead_keys]
+        dead = [s["display"] for s in _SOURCES
+                if k in s["kinds"] and s["key"] in dead_keys]
         got: list[str] = []
         if hit:
             for it in hit[1]:
@@ -802,16 +957,22 @@ def cache_status() -> dict[str, Any]:
                 "age": int(age),
                 "fresh": age < _TTL,
                 "updated_at": int(hit[0]),
+                "declared": declared,
                 "sources": srcs,
+                "dead": dead,
                 "got": got,
             }
         else:
             out["kinds"][k] = {"count": 0, "age": None, "fresh": False,
-                               "updated_at": None, "sources": srcs, "got": []}
+                               "updated_at": None, "declared": declared,
+                               "sources": srcs, "dead": dead, "got": []}
     ages = [v["age"] for v in out["kinds"].values() if v["age"] is not None]
     out["stale_count"] = sum(1 for v in out["kinds"].values() if not v["fresh"])
     out["oldest_age"] = max(ages) if ages else None
     out["total"] = sum(v["count"] for v in out["kinds"].values())
+    # 「长期零产出」必须是**全局可见**的一份名单：它不属于某一类榜单，
+    # 而是"这个源已经废了"这件事本身。收尾日志和 /api/ranks/status 都读它。
+    out["zero_yield"] = zero_yield_report()
     return out
 
 
@@ -908,7 +1069,13 @@ def _fetch_source(src: dict[str, Any], kind: str) -> list[dict[str, Any]]:
         items = src["parser"](html, kind)
     except Exception as e:  # noqa: BLE001
         print(f"  [ranks] {src['key']} {kind} 解析失败：{e}", flush=True)
+        # 解析器自己抛了 —— 这也是"页面在手却一条没出"，一样要记账。
+        _note_yield(src["key"], kind, 0)
         return []
+    # ⚠ 记在**解析之后**：页面 200 但结构变了，这里拿到的是 0 条，
+    #   而 `_note_ok()` 早就把这个站记成"健康"了（它在上面、解析之前）。
+    #   不记这一笔，源可以死一整年而账本全绿（2026-12-01 的 384g）。
+    _note_yield(src["key"], kind, len(items))
     if not items:
         print(f"  [ranks] {src['key']} {kind} 解析出 0 条（站点改版？）", flush=True)
     return items
@@ -1230,6 +1397,10 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
         "ok": ok, "failed": failed, "skipped": skipped,
         "pending": len(pending), "pending_kinds": pending,
         "targets": targets, "elapsed": round(time.time() - started, 2),
+        # 「成功 7 / 失败 0」不等于"七个榜都是新鲜的"：某个源可能页面 200、
+        # 模板改版、解析 0 条（384g 就是这么死了 170 轮）。它既不算成功
+        # 也不算失败 —— 必须单独一格，否则收尾那行读起来是"一切正常"。
+        "zero_yield": zero_yield_report(),
         "status": cache_status(),
     }
 

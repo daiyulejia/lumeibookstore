@@ -582,6 +582,14 @@ def main() -> int:
               bool(d.get("label")) and bool(d.get("desc")))
         check("age/fresh 字段还在（界面靠它说『x 分钟前更新』）",
               "age" in d and "fresh" in d)
+        # 声明 / 有效 / 长期零产出 三者必须都从接口露出来，否则「页脚少了谁」
+        # 只能靠人去猜（384g 死了 170 轮就是这么被藏住的）。
+        check("接口同时给了 declared_sources（声明）与 dead_sources（长期零产出）",
+              isinstance(d.get("declared_sources"), list)
+              and isinstance(d.get("dead_sources"), list))
+        check("这两个字段没说反：有效 = 声明 - 长期零产出",
+              set(d.get("sources") or [])
+              == set(d.get("declared_sources") or []) - set(d.get("dead_sources") or []))
         r2 = cli.get("/api/ranks?kind=nonexistent_xyz")
         check(f"未知 kind → 400（{r2.status_code}）", r2.status_code == 400)
         r3 = cli.get("/api/ranks/kinds")
@@ -591,8 +599,14 @@ def main() -> int:
         # 状态接口里要能看到"声明来源"与"实际抓到的来源"
         r4 = cli.get("/api/ranks/status")
         kst = (r4.json().get("cache", {}).get("kinds", {}) or {}).get("allvisit", {})
-        check("status 里带了 sources（声明）",
+        check("status 里带了 sources（有效来源，页脚用它）",
               isinstance(kst.get("sources"), list) and len(kst["sources"]) >= 3)
+        check("status 里带了 declared（声明：该去哪几个站）",
+              isinstance(kst.get("declared"), list) and len(kst["declared"]) >= 3)
+        check("status 里带了 dead（长期零产出，空列表也要给）",
+              isinstance(kst.get("dead"), list))
+        check("status 里带了 zero_yield 总名单（跨类目一份）",
+              isinstance(r4.json().get("cache", {}).get("zero_yield"), list))
         check("status 里带了 got（实际抓到的来源）",
               isinstance(kst.get("got"), list) and len(kst["got"]) >= 4)
         check("status 的 got 与 sources 数量一致（抽风会在这里露出来）",
@@ -1031,6 +1045,149 @@ def main() -> int:
     need = {"成功", "失败", "跳过", "没跑完", "类目", "耗时"}
     check(f"ranks.refresh 埋点字段齐全（缺：{sorted(need - call_kw)}）",
           need <= call_kw)
+
+    print("== U. 来源产出账：页面 200 但一条也解析不出来 ==")
+    # 2026-12-01 实测：384g.com 整站改版（现在返回「新笔趣阁」那套模板，
+    # 没有 `rankinglist` 表），`parse_384g()` 恒返回 []。而 `_note_ok()`
+    # 排在**解析之前**、按 HTTP 200 就把它记成健康 —— 于是熔断器里它永远
+    # 是"好站"、页脚永远写「综合 4 个站」，唯一的痕迹是一句 print
+    # （进 uvicorn stdout，`logs/app.log` 里一个字都没有）。
+    # 实测 170 轮 × 5 类 = 845 行「解析出 0 条」，而每轮收尾都写「成功 7 / 失败 0」。
+    import logging as _lg  # noqa: PLC0415
+
+    class _Cap(_lg.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines: list[str] = []
+
+        def emit(self, rec):
+            self.lines.append(rec.getMessage())
+
+    ranks._YIELD.clear()
+    cap = _Cap()
+    _lg.getLogger("novel.ranks").addHandler(cap)
+    _lg.getLogger("novel.ranks").setLevel(_lg.INFO)
+    try:
+        # ⚠ 单位是**分钟**，不是"第几次抓取"。第一版写成 `YIELD_DEAD = 3`
+        #   （"连续 3 轮"），实测每刷新一轮 streak 涨 5 —— 384g 一个源供
+        #   5 个类目，每个类目各记一笔，"3 轮"其实是半轮就判死。
+        #   所以这里断言的是"时间"：刚零产出时不算长期，过了门槛才算。
+        ranks._note_yield("u_src", "allvisit", 0)
+        check("刚零产出还不算「长期」（门槛按分钟计，抖一下不许判死）",
+              ranks.zero_yield_report() == [])
+
+        # ⚠ 回拨的分钟数**写死**，不能写成 `YIELD_DEAD_MIN + 5`：
+        #   第一版就是这么写的，结果把门槛改成 99999 那条突变「存活」了 ——
+        #   因为断言跟着常量一起变大，成了恒真（"判据不许依赖被测常量"）。
+        #   两个端点都要钉：120 分钟必须算长期、30 分钟必须不算。
+        ranks._YIELD["u_src"]["since"] = time.time() - 120 * 60
+        rep_zy = ranks.zero_yield_report()
+        check(f"零产出 120 分钟 → 进名单（{rep_zy}）",
+              len(rep_zy) == 1 and rep_zy[0]["key"] == "u_src"
+              and rep_zy[0]["minutes"] >= 120)
+        # 近端反向：30 分钟不算长期（门槛在 90 分钟，不许提前判死）
+        ranks._YIELD["u_near"] = {"since": time.time() - 30 * 60, "last": 0,
+                                  "at": time.time(), "kind": "allvisit"}
+        check("零产出 30 分钟不算长期（门槛真的在 90 分钟附近，不是 0）",
+              all(d["key"] != "u_near" for d in ranks.zero_yield_report()))
+        del ranks._YIELD["u_near"]
+        # 再记一笔（真实的一次抓取）才会打日志：越线那一刻
+        ranks._note_yield("u_src", "allvisit", 0)
+        blanks = [x for x in cap.lines if "ranks.blank" in x]
+        check("越线那一刻点名一次", len(blanks) == 1)
+        check("点名行带来源与分钟（grep 得动，单位写清楚）",
+              bool(blanks) and "来源=u_src" in blanks[0]
+              and "零产出分钟=" in blanks[0])
+
+        ranks._note_yield("u_src", "allvisit", 0)
+        check("同一次零产出不重复刷屏（一个源一轮就 5 条，喊多了要淹）",
+              len([x for x in cap.lines if "ranks.blank" in x]) == 1)
+
+        ranks._note_yield("u_src", "allvisit", 7)
+        check("出条即复活：名单清空", ranks.zero_yield_report() == [])
+        check("复活也点名（不然没人知道它回来过、也没人查当初为什么死）",
+              any("ranks.revive" in x for x in cap.lines))
+    finally:
+        _lg.getLogger("novel.ranks").removeHandler(cap)
+
+    # 声明 vs 有效：长期零产出的源必须从「综合 N 个站」里掉出去，
+    # 但**不能**从抓取名单里删掉（删了就没有复活的机会 —— 只进不出的判据
+    # 2026-11-17 已经栽过一次）。
+    ranks._YIELD.clear()
+    ranks._YIELD["384g"] = {"since": time.time() - (ranks.YIELD_DEAD_MIN + 60) * 60,
+                            "last": 0, "at": time.time(), "kind": "allvisit"}
+    check("长期零产出的源仍在「声明」里（还在抓，才有复活机会）",
+          "384g.com" in ranks.sources_for("allvisit"))
+    check("但不再算进「有效来源」（页脚那句『综合 N 个站点』）",
+          "384g.com" not in ranks.sources_effective("allvisit"))
+    check("有效来源没被一起判死（还剩 >=2 个）",
+          len(ranks.sources_effective("allvisit")) >= 2)
+    st_u = ranks.cache_status()["kinds"]["allvisit"]
+    check("体检里三个词分开：声明 / 有效 / 长期零产出",
+          bool(st_u.get("declared"))
+          and "384g.com" in (st_u.get("dead") or [])
+          and "384g.com" not in (st_u.get("sources") or []))
+
+    # 落盘/读回：重启一次就把起点清零的话，门槛永远攒不够
+    # （线上每天 ship 都会重启一次进程）
+    saved_db = ranks._DB
+    _since = time.time() - (ranks.YIELD_DEAD_MIN + 30) * 60
+    ranks._YIELD.clear()
+    ranks._YIELD["u_persist"] = {"since": _since, "last": 0,
+                                 "at": time.time(), "kind": "allvisit"}
+    ranks._save_to_disk()
+    ranks._YIELD.clear()
+    ranks._CACHE.clear()
+    ranks._loaded = False
+    ranks._load_from_disk()
+    check("产出账随榜单缓存一起落盘/读回（重启不清零）",
+          abs(float(ranks._YIELD.get("u_persist", {}).get("since") or 0) - _since) < 1.0)
+    ranks._YIELD.clear()
+
+    # 自限流（我们自己的限流冷却，一个请求都没发）**不能**记成
+    # "这个源零产出" —— 那是把「我方保护」记成「远端故障」，11-16 栽过。
+    _orig_fetch = ranks.fetch_text
+    from app.errors import LocalCooldown  # noqa: PLC0415
+
+    def _cool(url, **kw):
+        raise LocalCooldown("该站点刚被限流，冷却中（还剩 60s）")
+
+    ranks.fetch_text = _cool
+    try:
+        _fake = {"key": "u_cool", "display": "u", "url": "https://u.example/x",
+                 "parser": lambda h, k: [], "kinds": {"allvisit"}}
+        _out = ranks._fetch_source(_fake, "allvisit")
+        check("自限流跳过不记产出账（不是改版，是我们没发请求）",
+              _out == [] and "u_cool" not in ranks._YIELD)
+    finally:
+        ranks.fetch_text = _orig_fetch
+    ranks._YIELD.clear()
+
+    # 端到端：**页面确实抓到了、也确实解析了、就是 0 条** —— 这才是今天的形态。
+    # 上面 u_cool 那条走的是"根本没发请求"，两条不能混（处置相反）。
+    _ok_fetch = ranks.fetch_text
+    ranks.fetch_text = lambda url, **kw: "<html>改版了，没有榜单表</html>"
+    try:
+        _fake2 = {"key": "u_blank", "display": "u", "url": "https://u.example/y",
+                  "parser": lambda h, k: [], "kinds": {"allvisit"}}
+        ranks._fetch_source(_fake2, "allvisit")
+        _rec = ranks._YIELD.get("u_blank", {})
+        check(f"页面抓到但解析 0 条 → 记下零产出起点（{_rec}）",
+              float(_rec.get("since") or 0) > 0 and _rec.get("last") == 0)
+    finally:
+        ranks.fetch_text = _ok_fetch
+    ranks._YIELD.clear()
+
+    # 位置闸门：`_note_yield` 必须排在 parser 调用**之后**。
+    # 挪回 `_note_ok` 旁边（解析之前）就等于又在数"HTTP 是不是 200" ——
+    # 今天这个 bug 就是这么来的，而那时上面所有断言依然是绿的。
+    src_txt = (ROOT / "app" / "ranks.py").read_text(encoding="utf-8")
+    i_parse = src_txt.find('items = src["parser"](html, kind)')
+    i_yield = src_txt.find('_note_yield(src["key"], kind, len(items))')
+    check("产出账记在解析之后（不是「HTTP 200 就算有产出」）",
+          0 <= i_parse < i_yield)
+
+    ranks._DB = saved_db
 
     print()
     if fails:
