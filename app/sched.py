@@ -129,19 +129,14 @@ class _Scheduler:
                         parts.append(f"{pend} 类撞预算没跑完（{names}）")
                     self.last_error = "；".join(parts)
             # 「收手可以，不许沉默地收手」：欠了几类、是哪几类，必须落这一行。
-            pend_part = (f" / 没跑完 {self.last_pending}"
-                         f"（{'、'.join(self.last_pending_kinds)}）"
-                         if self.last_pending else "")
-            # 「成功 N / 失败 0」会盖住第三种结局：**页面抓到了、但一条也没解析出来**
-            # （站点改版）。384g 就这么静默死了 170 轮、845 行零产出，
-            # 而每轮收尾都写"成功 7 / 失败 0"。这一格补上它就藏不住。
-            zy = rep.get("zero_yield") or []
-            self.last_zero_yield = zy
-            names_zy = "、".join(
-                "%s×%d分钟" % (d.get("key"), d.get("minutes")) for d in zy)
-            zy_part = f" / 零产出源 {len(zy)}（{names_zy}）" if zy else ""
-            print(f"  [sched] 榜单刷新完成：成功 {rep['ok']} / 失败 {rep['failed']}"
-                  f"{pend_part}{zy_part}，耗时 {rep['elapsed']}s", flush=True)
+            # ⚠ 这一行原来走 `print`，而 print 进的是 serve.py 重定向的
+            #   原始 stdout（`logs/server-*.log`）—— 本机实例 216 轮刷新，
+            #   `logs/app.log` 里一行都没有。所以账本统一交给
+            #   `ranks.log_summary()`（唯一实现），和手动接口同一份口径。
+            #   零产出源也由它带出来：`成功 7 / 失败 0` 会盖住
+            #   "页面抓到了、但一条也没解析出来"这种改版（12-01 的 384g）。
+            self.last_zero_yield = rep.get("zero_yield") or []
+            _rk.log_summary(rep, source="sched")
             return rep
         except Exception as e:  # noqa: BLE001
             with self._lock:
@@ -149,7 +144,9 @@ class _Scheduler:
                 # 这一轮连账都没有，留着上一轮的 pending 只会误导
                 self.last_pending = 0
                 self.last_pending_kinds = []
-            print(f"  [sched] 榜单刷新出错（下个周期重试）：{e}", flush=True)
+            # 连账都没有的一轮也要走**同一份**实现（不许在这里再手写一遍）。
+            # `failed=-1` 是既有口径：整轮没跑起来，不是"某几类抓不到"。
+            _rk.log_summary({"failed": -1}, source="sched", error=str(e))
             return {"ok": 0, "failed": -1, "error": str(e)}
         finally:
             with self._lock:

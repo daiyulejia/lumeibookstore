@@ -148,10 +148,30 @@ def main() -> int:
         use(p, budget=0.25)
         # 收手那行日志必须点名「还欠哪几类」—— 原来是「已完成 0/7」，
         # 而字段只在返回值里，真实调用方（定时任务）根本不看返回值。
-        cap = io.StringIO()
-        with contextlib.redirect_stdout(cap):
+        # ⚠ 2026-12-02：抓 **logging** 而不是 stdout。这条账原来是 print，
+        #   落进 serve.py 重定向的 server-*.log，app.log 里 216 轮零行；
+        #   `redirect_stdout` 只证明"喊了"，不证明"留了档"。
+        import logging  # noqa: PLC0415
+
+        class _Cap(logging.Handler):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lines: list[str] = []
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.lines.append(record.getMessage())
+
+        _cap = _Cap()
+        _lgr = logging.getLogger("novel.ranks")
+        _old = _lgr.level
+        _lgr.addHandler(_cap)
+        _lgr.setLevel(logging.INFO)
+        try:
             rep = R.refresh(force=True)
-        out = cap.getvalue()
+        finally:
+            _lgr.removeHandler(_cap)
+            _lgr.setLevel(_old)
+        out = "\n".join(_cap.lines)
         print(f"     ok={rep['ok']} pending={rep.get('pending')} "
               f"pending_kinds={rep.get('pending_kinds')}")
         check("报出了 pending（没跑完的不许装作跑完了）",

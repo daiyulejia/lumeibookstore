@@ -89,6 +89,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -608,8 +609,8 @@ def parse_hodei(html: str, kind: str) -> list[dict[str, Any]]:
     if dflt and len(dflt) > 1:
         same = ([r["title"] for r in dflt] == [r["title"] for r in picked])
         if same:
-            print(f"  [ranks] hodei {kind}（{tab}）抽出来是站点的默认序，"
-                  f"不是真榜单，跳过", flush=True)
+            _log.warning("hodei %s（%s）抽出来是站点的默认序，不是真榜单，跳过",
+                         kind, tab)
             return []
 
     out = picked[:MAX_ITEMS]
@@ -853,7 +854,7 @@ def _save_to_disk() -> None:
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, _DB)          # 原子替换，不会读到半个文件
     except Exception as e:  # noqa: BLE001
-        print(f"  [ranks] 缓存落盘失败（不影响使用）：{e}", flush=True)
+        _log.warning("缓存落盘失败（不影响使用）：%s", e)
 
 
 def _note_yield(key: str, kind: str, n: int) -> None:
@@ -993,8 +994,8 @@ def _note_fail(key: str, kind: str, exc: BaseException) -> None:
     """记一次榜单抓取失败（复用搜索那套熔断器，见 `_breaker_key`）。"""
     cd = HEALTH.note_fail(_breaker_key(key), exc)
     if cd:
-        print(f"  [ranks] 来源 {key} 连续失败，熔断 {int(cd // 60) or 1} 分钟"
-              f"（{kind} 这一类这轮不更新）", flush=True)
+        _log.warning("来源 %s 连续失败，熔断 %d 分钟（%s 这一类这轮不更新）",
+                     key, int(cd // 60) or 1, kind)
 
 
 def _note_ok(key: str) -> None:
@@ -1023,7 +1024,7 @@ def _fetch_source(src: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     #   到点收手 → 后面没跑的类目这一轮就不更新了。
     #   现在两边各记一本账（见 `_breaker_key`）：它挂了，榜单也不再等它。
     if not HEALTH.allows(_breaker_key(src["key"])):
-        print(f"  [ranks] {src['key']} 熔断中，{kind} 这一轮跳过", flush=True)
+        _log.info("%s 熔断中，%s 这一轮跳过", src["key"], kind)
         return []
 
     # ⚠ 一个来源要不要走 memo，只在**这一处**决定（读写共用这个变量）。
@@ -1054,10 +1055,10 @@ def _fetch_source(src: dict[str, Any], kind: str) -> list[dict[str, Any]]:
             #   于是同一轮刷新里这个源的所有类目一起被判死 ——
             #   而我们真正该做的是"等它"，不是"封它"。
             if is_local_cooldown(e):
-                print(f"  [ranks] {src['key']} {kind} 本地限流冷却中，跳过"
-                      f"（不算故障）：{e}", flush=True)
+                _log.info("%s %s 本地限流冷却中，跳过（不算故障）：%s",
+                          src["key"], kind, e)
                 return []
-            print(f"  [ranks] {src['key']} {kind} 抓取失败：{e}", flush=True)
+            _log.warning("%s %s 抓取失败：%s", src["key"], kind, e)
             _note_fail(src["key"], kind, e)
             return []
         if once:
@@ -1068,7 +1069,7 @@ def _fetch_source(src: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     try:
         items = src["parser"](html, kind)
     except Exception as e:  # noqa: BLE001
-        print(f"  [ranks] {src['key']} {kind} 解析失败：{e}", flush=True)
+        _log.warning("%s %s 解析失败：%s", src["key"], kind, e)
         # 解析器自己抛了 —— 这也是"页面在手却一条没出"，一样要记账。
         _note_yield(src["key"], kind, 0)
         return []
@@ -1077,7 +1078,7 @@ def _fetch_source(src: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     #   不记这一笔，源可以死一整年而账本全绿（2026-12-01 的 384g）。
     _note_yield(src["key"], kind, len(items))
     if not items:
-        print(f"  [ranks] {src['key']} {kind} 解析出 0 条（站点改版？）", flush=True)
+        _log.warning("%s %s 解析出 0 条（站点改版？）", src["key"], kind)
     return items
 
 
@@ -1142,7 +1143,7 @@ def _fetch_one(kind: str) -> list[dict[str, Any]]:
                 try:
                     got[futs[f]] = f.result()
                 except Exception as e:  # noqa: BLE001
-                    print(f"  [ranks] 来源 {futs[f]} {kind} 异常：{e}", flush=True)
+                    _log.warning("来源 %s %s 异常：%s", futs[f], kind, e)
                     got[futs[f]] = []
             buckets = [got.get(i, []) for i in range(len(srcs))]
 
@@ -1245,11 +1246,11 @@ def _kick_bg_refresh(kind: str) -> None:
                 with _lock:
                     _CACHE[kind] = (time.time(), items)
                 _save_to_disk()
-                print(f"  [ranks] 后台刷新 {kind}：{len(items)} 条", flush=True)
+                _log.info("后台刷新 %s：%d 条", kind, len(items))
             else:
-                print(f"  [ranks] 后台刷新 {kind}：没抓到，保留旧数据", flush=True)
+                _log.info("后台刷新 %s：没抓到，保留旧数据", kind)
         except Exception as e:  # noqa: BLE001
-            print(f"  [ranks] 后台刷新 {kind} 失败：{e}", flush=True)
+            _log.warning("后台刷新 %s 失败：%s", kind, e)
         finally:
             with _lock:
                 _BG.discard(kind)
@@ -1347,7 +1348,7 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
             # 抓到空：多半是站点抽风。不覆盖旧缓存，计入 failed。
             return False
         except Exception as e:  # noqa: BLE001
-            print(f"  [ranks] refresh {k} 失败：{e}", flush=True)
+            _log.warning("refresh %s 失败：%s", k, e)
             return False
         finally:
             with _lock:
@@ -1375,9 +1376,9 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
             #   （不经过 /api/ranks/refresh），那一层日志也被丢掉了
             #   —— 于是线上看到"成功 6 / 失败 0"，谁也不知道少了哪一类。
             left = [k for k in targets if k not in done]
-            print(f"  [ranks] 刷新超预算（{RANKS_REFRESH_BUDGET:.0f}s），先收手："
-                  f"已完成 {len(done)}/{len(targets)}，还欠 {len(left)} 类"
-                  f"（{'、'.join(left)}）", flush=True)
+            _log.warning("刷新超预算（%.0fs），先收手：已完成 %d/%d，还欠 %d 类（%s）",
+                         RANKS_REFRESH_BUDGET, len(done), len(targets),
+                         len(left), "、".join(left))
         finally:
             # 不等没回来的慢源 —— 它们在后台自然结束（每次抓取都有 timeout），
             # 这一轮的调用方不该陪着它们等。
@@ -1403,6 +1404,50 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
         "zero_yield": zero_yield_report(),
         "status": cache_status(),
     }
+
+
+def log_summary(rep: dict[str, Any], source: str = "sched",
+                error: str = "") -> None:
+    """把一轮刷新的账写进**结构化日志** —— 全仓唯一实现，两个入口都调这里。
+
+    为什么必须收成一份（2026-12-02 实测）
+    ------------------------------------
+    同一件事原来有两份手写：
+      · `/api/ranks/refresh`（手动按钮）→ `log_event(ranks.refresh, …)`，进 app.log；
+      · 进程内定时线程（`app/sched.py`）→ `print("  [sched] 榜单刷新完成…")`，
+        进的是 serve.py 重定向的**原始 stdout**（`logs/server-*.log`）。
+    而生产上每 30 分钟真的在跑的是**后者**。本机实例 11-27 21:16 起到今天
+    跑了 216 轮：`logs/app.log` 里 `[ranks]/[sched]` 一共 **0 行**、
+    `ranks.refresh` **0 条**；218 行「榜单刷新完成」全躺在
+    `logs/server-2026-11-27.log` 里。日报和巡检 grep 的是 app.log ——
+    于是"某一类榜单停止更新"在 app.log 侧完全不可见（12-01 那个 384g
+    死了 170 轮就是这么藏住的）。
+
+    ⚠ 别再拆成两份写。两份手写的结果不是"多一处保险"，而是"只有被坏数据
+      喂过的那一份是对的"（11-29/11-30 的限速话术就是这么分家的）。
+    """
+    zy = rep.get("zero_yield") or []
+    # 取不到的字段写 `?`，**不补 0** —— 补 0 会把"这一轮根本没跑出账"
+    # 混成"跑了、成功 0"，两种处置完全相反（11-19/11-24 的老坑）。
+    def _v(v: Any) -> str:
+        return "?" if v is None else str(v)
+
+    log_event(
+        _log, "ranks.refresh",
+        logging.ERROR if error else logging.INFO,
+        触发=source,
+        成功=_v(rep.get("ok")), 失败=_v(rep.get("failed")),
+        跳过=_v(rep.get("skipped")),
+        没跑完=_v(rep.get("pending")),
+        # 「没跑完」和「谁没跑完」必须同一行：只报个数的话，
+        # 运维还得去翻另一行才知道少了哪一类。
+        欠=(",".join(rep.get("pending_kinds") or []) or "-"),
+        零产出=len(zy),
+        零产出源=(",".join(
+            "%s×%s分钟" % (d.get("key"), d.get("minutes")) for d in zy) or "-"),
+        耗时=_v(rep.get("elapsed")),
+        **({"错误": error} if error else {}),
+    )
 
 
 def get_many(kinds: list[str]) -> dict[str, list[dict[str, Any]]]:

@@ -58,12 +58,12 @@ def main() -> int:
 
     fails: list[str] = []
 
-    def check(label, cond):
+    def check(label, cond, extra=""):
         if cond:
             print(f"  ✓ {label}")
         else:
             fails.append(label)
-            print(f"  ✗ {label}")
+            print(f"  ✗ {label}" + (f"  {extra}" if extra else ""))
 
     # -----------------------------------------------------------------
     print("== A. 384g 榜单解析（真实样本）==")
@@ -1027,24 +1027,117 @@ def main() -> int:
 
     # ⑤ 刷新收尾那行埋点必须带"没跑完的类目"——
     #    日志里只有 `ms="25006 慢"` 时查不出是哪几类没更新，正是这次要修的。
+    #
+    #    ⚠ 2026-12-02 改：判据原来盯的是 `main.py` 里那一处 `log_event`。
+    #      于是它只证明了"**手动按钮**那条路留了痕"——而生产上每 30 分钟
+    #      真的在跑的是 `sched.run_once()`，它当时写的是 `print`（进
+    #      `logs/server-*.log`，app.log 里 216 轮零行），照样全绿。
+    #      现在改成盯「唯一实现 + 两个入口都调它」，少一个入口就红。
     import ast  # noqa: PLC0415
-    main_src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
-    tree = ast.parse(main_src)
-    refresh_fn = next((n for n in ast.walk(tree)
-                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                       and n.name == "ranks_refresh"), None)
+
+    def _module_src(name: str) -> str:
+        return (ROOT / "app" / name).read_text(encoding="utf-8")
+
+    # ⑤-a 全仓只允许 `ranks.refresh` 在**一个**地方发出去（唯一实现）。
+    fired_at: list[str] = []
+    for py in sorted((ROOT / "app").glob("*.py")):
+        t = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(t):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "log_event"
+                    and any(isinstance(a, ast.Constant) and a.value == "ranks.refresh"
+                            for a in node.args)):
+                fired_at.append(py.name)
+    check(f"ranks.refresh 只有一处发出去（实际：{fired_at}）",
+          fired_at == ["ranks.py"],
+          "两份手写账=只有被坏数据喂过的那份是对的（11-29/11-30 的教训）")
+
+    # ⑤-b 那一份的字段必须齐全 —— 少了 `触发` 就分不清是谁在跑。
+    sum_fn = next((n for n in ast.walk(ast.parse(_module_src("ranks.py")))
+                   if isinstance(n, ast.FunctionDef) and n.name == "log_summary"), None)
     call_kw: set[str] = set()
-    if refresh_fn is not None:
-        for node in ast.walk(refresh_fn):
+    if sum_fn is not None:
+        for node in ast.walk(sum_fn):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                     and node.func.id == "log_event"):
-                kws = [k.arg for k in node.keywords]
-                if "ranks.refresh" in [a.value for a in node.args
-                                       if isinstance(a, ast.Constant)]:
-                    call_kw = {k for k in kws if k}
-    need = {"成功", "失败", "跳过", "没跑完", "类目", "耗时"}
+                call_kw = {k.arg for k in node.keywords if k.arg}
+    need = {"触发", "成功", "失败", "跳过", "没跑完", "欠", "零产出",
+            "零产出源", "耗时"}
     check(f"ranks.refresh 埋点字段齐全（缺：{sorted(need - call_kw)}）",
           need <= call_kw)
+
+    # ⑤-c 两个入口都调 log_summary，一个都不许漏。
+    #     ⚠ 定位要落在**实现**上：`sched.py` 里有两个 run_once ——
+    #       类方法 `_Scheduler.run_once`（真干活）和模块级的转发函数。
+    #       按名字 `next()` 会撞上转发那一个，判据就恒红/恒绿了。
+    for fname, owner, fn_name in (("main.py", None, "ranks_refresh"),
+                                  ("sched.py", "_Scheduler", "run_once")):
+        t = ast.parse(_module_src(fname))
+        scope = t
+        if owner:
+            scope = next((n for n in ast.walk(t)
+                          if isinstance(n, ast.ClassDef) and n.name == owner), t)
+        fn = next((n for n in ast.walk(scope)
+                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and n.name == fn_name), None)
+        called = bool(fn is not None) and any(
+            isinstance(n, ast.Call)
+            and (getattr(n.func, "id", "") == "log_summary"
+                 or getattr(n.func, "attr", "") == "log_summary")
+            for n in ast.walk(fn))
+        check(f"{fname}::{(owner + '.') if owner else ''}{fn_name} 走了唯一的账本实现",
+              called, "这条入口的账会落到别处（多半是 stdout），复盘 grep 不到")
+
+    # ⑤-d 反向：账**不许**只 print 出去（print 进 server-*.log，不进 app.log）。
+    #     用 AST 找真正的 print 调用 —— 按行 grep 会被注释/文档字符串误伤
+    #     （第一版就是这么红的：命中的是 log_summary 自己的说明文字）。
+    for fname in ("ranks.py", "sched.py"):
+        t = ast.parse(_module_src(fname))
+        bad = []
+        for node in ast.walk(t):
+            if not (isinstance(node, ast.Call)
+                    and getattr(node.func, "id", "") == "print"):
+                continue
+            text = " ".join(a.value for a in node.args
+                            if isinstance(a, ast.Constant) and isinstance(a.value, str))
+            if "榜单刷新" in text or "刷新超预算" in text:
+                bad.append(node.lineno)
+        check(f"{fname} 不再用 print 记刷新账（第 {bad} 行）", not bad,
+              "print 的是 stdout，app.log 里一个字都没有")
+
+    # ⑤-e 账本的**内容契约**：直接喂一份带欠账/零产出的 rep，看那一行写全没有。
+    #     上面几条钉的是"账走上哪条路"，这条钉的是"账里有没有东西" ——
+    #     两条都要有，否则把 `欠=` 写成常量也照样绿（实测：反证当场抓到）。
+    import io as _io  # noqa: PLC0415
+    import logging as _lg0  # noqa: PLC0415
+
+    class _C(_lg0.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines: list[str] = []
+
+        def emit(self, rec):
+            self.lines.append(rec.getMessage())
+
+    _c = _C()
+    _l = _lg0.getLogger("novel.ranks")
+    _old_lv = _l.level
+    _l.addHandler(_c)
+    _l.setLevel(_lg0.INFO)
+    try:
+        ranks.log_summary(
+            {"ok": 6, "failed": 0, "skipped": 0, "pending": 1,
+             "pending_kinds": ["lastupdate"], "elapsed": 1.25,
+             "zero_yield": [{"key": "384g", "minutes": 120}]},
+            source="api")
+    finally:
+        _l.removeHandler(_c)
+        _l.setLevel(_old_lv)
+    line = next((x for x in _c.lines if x.startswith("ranks.refresh")), "")
+    print(f"     账本样例：{line}")
+    for token in ("触发=api", "没跑完=1", "欠=lastupdate",
+                  "零产出=1", "零产出源=384g×120分钟", "耗时=1.25"):
+        check(f"账本里有 {token}", token in line)
 
     print("== U. 来源产出账：页面 200 但一条也解析不出来 ==")
     # 2026-12-01 实测：384g.com 整站改版（现在返回「新笔趣阁」那套模板，

@@ -581,6 +581,33 @@ MUTATIONS: list[Mutation] = [
              '            payload[_YIELD_KEY] = {}',
              RANKS_TEST),
 
+    # ------------- 定时刷新的账必须进 app.log（tools/test_sched.py F / test_ranks.py ⑤）------
+    # 2026-12-02：本机实例 216 轮刷新，`logs/app.log` 里 `[ranks]/[sched]` **0 行**、
+    # `ranks.refresh` **0 条** —— 218 行「榜单刷新完成」全在
+    # `logs/server-2026-11-27.log`（serve.py 重定向的原始 stdout）。
+    # 旧判据用 `redirect_stdout` 断言，只证明"喊了"，不证明"留了档"。
+    # 这一组钉的是：账**必须**走那唯一一份实现，且两个入口都得调。
+    Mutation("刷新账", "定时线程退回 print（= 今天这个 bug 本身）",
+             SCHED,
+             '            _rk.log_summary(rep, source="sched")',
+             '            print(f"  [sched] 榜单刷新完成：成功 {rep[\'ok\']}")',
+             SCHED_TEST),
+    Mutation("刷新账", "账本去掉「触发」字段（分不清是定时还是手动）",
+             RANKS,
+             "        触发=source,",
+             "        # 触发=source,",
+             RANKS_TEST),
+    Mutation("刷新账", "事件名改成 ranks.summary（口径漂移，grep 不到）",
+             RANKS,
+             '        _log, "ranks.refresh",',
+             '        _log, "ranks.summary",',
+             RANKS_TEST),
+    Mutation("刷新账", "手动接口不记账（只剩定时那一个入口有账）",
+             MAIN,
+             '    _rk.log_summary(rep, source="api")',
+             '    pass  # 账本被拆走',
+             RANKS_TEST),
+
     # ------------- 非小说站拦截（tools/test_offtopic.py）--------------
     # ⚠ 这一组之前**一条反证都没有**（漏项）。它的失败方式全是静默的：
     #   漫画/音乐站混在候选池里、轻小说站被误清掉、判据能匹配空串 ——
@@ -718,12 +745,10 @@ MUTATIONS: list[Mutation] = [
              '        _note_ok(src["key"])',
              "        pass",
              RANKS_TEST),
-    Mutation("ranksbreaker", "刷新日志不写「哪几类没跑完」（事后查不出漏哪类）",
-             MAIN,
-             '              成功=rep.get("ok"), 失败=rep.get("failed"),\n'
-             '              跳过=rep.get("skipped"), 没跑完=rep.get("pending"),\n',
-             '              成功=rep.get("ok"), 失败=rep.get("failed"),\n'
-             '              跳过=rep.get("skipped"),\n',
+    Mutation("ranksbreaker", "刷新账不写「哪几类没跑完」（事后查不出漏哪类）",
+             RANKS,
+             '        欠=(",".join(rep.get("pending_kinds") or []) or "-"),',
+             '        欠="-",',
              RANKS_TEST),
     Mutation("ranksource", "把被 JS 挑战墙拦住的站加回来源表（页脚多数一个站、每轮白撞）",
              RANKS,
@@ -2654,12 +2679,10 @@ MUTATIONS: list[Mutation] = [
              "                    if False:\n"
              '                        parts.append(f"{pend} 类撞预算没跑完（{names}）")',
              SCHED_TEST),
-    Mutation("榜单账目", "sched 日志不提没跑完（收手变成静默）",
-             SCHED,
-             '            pend_part = (f" / 没跑完 {self.last_pending}"\n'
-             "                         f\"（{'、'.join(self.last_pending_kinds)}）\"\n"
-             "                         if self.last_pending else \"\")",
-             '            pend_part = ""',
+    Mutation("榜单账目", "sched 账本不提没跑完（收手变成静默）",
+             RANKS,
+             '        没跑完=_v(rep.get("pending")),',
+             '        没跑完=0,',
              SCHED_TEST),
     Mutation("榜单账目", "status 不暴露 pending（只有读日志的人知道）",
              SCHED,
@@ -2668,9 +2691,8 @@ MUTATIONS: list[Mutation] = [
              SCHED_TEST),
     Mutation("榜单账目", "ranks 收手只报个数、不点名（还欠哪几类查不出）",
              RANKS,
-             '                  f"已完成 {len(done)}/{len(targets)}，还欠 {len(left)} 类"\n'
-             "                  f\"（{'、'.join(left)}）\", flush=True)",
-             '                  f"已完成 {len(done)}/{len(targets)}", flush=True)',
+             '                         len(left), "、".join(left))',
+             '                         len(left), "")',
              RANKS_REFRESH_TEST),
     # ⚠ 「单源墙钟」这条：默认超时 25s 正好等于整轮预算 25s，于是
     #   一个慢源 = 一整类榜单停更一轮，而且不报错（连 `抓取失败` 都没有）。

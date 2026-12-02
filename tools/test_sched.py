@@ -207,6 +207,23 @@ def main() -> int:
     # 少了哪一类、到底有没有少，一个字都没有。`pending` 只存在于
     # refresh() 的返回值里，而定时任务是**直接调它**的（不走 /api/ranks/refresh
     # 那条带日志的入口），于是这层信息在唯一的真实调用路径上被丢掉了。
+    #
+    # ⚠ 2026-12-02 改：原来的断言 `redirect_stdout` 抓的是 **stdout** ——
+    #   "喊出来了"证明了，"留了档"没证明。定时线程的账当时正是走 print，
+    #   落到 serve.py 重定向的 `logs/server-*.log`；本机实例 216 轮刷新，
+    #   `logs/app.log` 里 0 行。判据测的是人能看见的那条路，不是复盘要
+    #   grep 的那条路，所以它绿了一整天而账本根本不存在。
+    #   现在改成抓 `novel.ranks` 的 logging 记录（app.log 侧同一份）。
+    import logging  # noqa: PLC0415
+
+    class _Cap(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lines: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.lines.append(record.getMessage())
+
     N = len(ranks.SUPPORTED)
     slow_kind = ranks.SUPPORTED[-1]["kind"]
 
@@ -218,20 +235,39 @@ def main() -> int:
     orig_budget = ranks.RANKS_REFRESH_BUDGET
     ranks._fetch_one = one_slow
     ranks.RANKS_REFRESH_BUDGET = 0.25
+    cap = _Cap()
+    _lg = logging.getLogger("novel.ranks")
+    old_level = _lg.level
+    _lg.addHandler(cap)
+    _lg.setLevel(logging.INFO)
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
             rep = sched.run_once()
     finally:
         ranks.RANKS_REFRESH_BUDGET = orig_budget
+        _lg.removeHandler(cap)
+        _lg.setLevel(old_level)
+    logs = "\n".join(cap.lines)
+    # 收尾那一行单独取出来 —— 断言必须落在**这一行**上：
+    # 别的行（「刷新超预算…还欠 X」）也带类名，混着看就会替它背锅。
+    summary = next((l for l in cap.lines if l.startswith("ranks.refresh")), "")
     out = buf.getvalue()
     st = sched.status()
     pend = int(rep.get("pending") or 0)
     print(f"     pending={pend} kinds={rep.get('pending_kinds')} "
-          f"status={ {k: st.get(k) for k in ('last_pending', 'last_pending_kinds', 'last_error')} }")
+          f"logger={summary[:120] or '(空)'}")
+    print(f"     status={ {k: st.get(k) for k in ('last_pending', 'last_pending_kinds', 'last_error')} }")
     check(f"确实有一类撞预算没跑完（pending={pend}）", pend == 1)
-    check(f"日志里点名了欠的那一类（{slow_kind}）",
-          "没跑完" in out and slow_kind in out)
+    check(f"收尾那行本身点名了欠的那一类（{slow_kind}）",
+          "没跑完=1" in summary and slow_kind in summary)
+    # 这一条是本次的主判据：账必须进 logging（→ app.log），不许只 print。
+    # 反向意义：把 sched 里的 log_summary 换成 print，这里立刻红。
+    check("账本进了结构化日志（不是只 print 到 stdout）",
+          any(l.startswith("ranks.refresh") for l in cap.lines))
+    if not any(l.startswith("ranks.refresh") for l in cap.lines):
+        print(f"     logger 捕获：{cap.lines or '(空)'} / stdout：{out[:100]!r}")
+    check("账本点名了触发方（触发=sched）", "触发=sched" in logs)
     check("status 能看见 pending（不只在日志里）",
           st.get("last_pending") == pend)
     check("status 能看见是哪几类",
@@ -242,14 +278,21 @@ def main() -> int:
     # 反向：没有欠账时不许恒真地报 pending / 报错
     ranks._fetch_one = fake_fetch({k: [item("都好")] for k in
                                    [d["kind"] for d in ranks.SUPPORTED]})
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    cap2 = _Cap()
+    _lg.addHandler(cap2)
+    _lg.setLevel(logging.INFO)
+    try:
         sched.run_once()
+    finally:
+        _lg.removeHandler(cap2)
+        _lg.setLevel(old_level)
+    logs2 = "\n".join(cap2.lines)
     st = sched.status()
     check("没有欠账时 pending=0", st.get("last_pending") == 0
           and not st.get("last_pending_kinds"))
     check("没有欠账时 last_error 清空", st.get("last_error") == "")
-    check("没有欠账时日志不提「没跑完」", "没跑完" not in buf.getvalue())
+    check("没有欠账时日志不提「没跑完」", "没跑完=0" in logs2
+          and "没跑完=1" not in logs2)
 
     # =====================================================================
     print()
