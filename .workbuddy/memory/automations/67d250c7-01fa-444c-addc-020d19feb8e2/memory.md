@@ -600,3 +600,27 @@
   再补 ship，按 `ranks.blank`/零产出源验收）；② 384g 现在是**分区榜**（10 分类×20 条），
   拼成总榜=编名次，是否改成「分类榜」类别待产品决定；③ `_shape_dead` 仍要 `hit==0`；
   ④ 百度反爬 / 第二问相关性 / `is_healthy` 终身比值 / ~300 非小说站。
+
+## 2026-12-02（第三十三跑）
+- 线上**第 21 天不可达**（22/80/443/8000 全 TimeoutError、ICMP 3/3 丢）→ 写
+  「**没有数据可判**」；本地零真实用户搜索 → known-missing 不新增。
+- 本地 8 本探针：命中 8/8、可读 8/8。**没有任何书卡在四段链路**（今天真的没有 0 条案例）。
+- 开工发现本地 8000 跑的是 **11-27 21:16 的旧代码**（`/api/ranks/status` 缺
+  `declared/dead/last_zero_yield`）→ 重启换当前代码。**量之前先确认尺子是新版。**
+- 主线（不在「0 条名单」里，在日志本身上）：**定时刷新的账写在 stdout**。
+  `sched.runs=216`，而 `app.log*` 里 `[ranks]/[sched]` **0 行**、`ranks.refresh` **0 条**；
+  218 行「榜单刷新完成」全在 `logs/server-2026-11-27.log`（serve.py 重定向的原始 stdout）。
+  两层根因：① 同一件事两份手写（`ranks.refresh` 只埋在手动接口，生产上只有定时线程在跑）；
+  ② 判据用 `redirect_stdout` 断言 → 测的是"人看得见的路"，不是复盘 grep 的那条。
+- 修：`ranks.log_summary()` 作唯一实现（触发/成功/失败/跳过/没跑完/欠/零产出/零产出源/
+  耗时，取不到写 `?`）；sched 与 main 两个入口都调它；ranks.py 14 处 print 改走 `_log`。
+- 判据：test_sched F 组改抓 logging +「不是只 print」；test_ranks ⑤ 组四条结构闸门
+  （唯一实现 / 两入口都调 / 不许 print / 内容契约）；test_ranks_refresh 同步改。
+- 反证：新组「刷新账」4/4 + 重锚 3 条 3/3；抓到**自己一次恒真**（`欠=` 改常量仍绿）
+  → 补 ⑤-e 内容契约。改动顶掉 3 条老靶点，`test_ship_chain` 第 1 分钟报脱节并已重锚。
+- ship 34m55s：静态 46 + 真机 24 全绿；**[3/4] 同步失败**（ssh 22 Connection timed out）
+  → **未部署**，线上仍 `6adaf5a`。commit `109e3e4` + `8821a4e` 已推送。
+- 本地实测账本生效：`384g allvisit 解析出 0 条` + `ranks.refresh 触发=sched …` 进 app.log。
+- 日报 `docs/search-review/2026-12-02.md`。欠账：① 实例 21 天不可达（恢复后核 md5 再补 ship，
+  按 `触发=sched` 验收）；② 384g 零产出 streak 今天 09:31 才起算（90 分钟门槛）；
+  ③ `_shape_dead` 仍要 `hit==0` / 百度反爬 / 第二问相关性 / `is_healthy` 终身比值 / ~300 非小说站。
