@@ -1219,8 +1219,10 @@ MUTATIONS: list[Mutation] = [
     # 这条路径此前一条测试都没有（grep preempt tools/test_*.py 是空的）。
     Mutation("联网账本", "preempt 分支误用只在串行分支存在的 `web`（未赋值就崩）",
              ENGINE,
-             '            web_tally = getattr(web_target, "last_tally", None) or None',
-             '            web_tally = getattr(web, "last_tally", None) or None',
+             '            web_tally = getattr(web_target, "last_tally", None) or None\n'
+             '            if results and probe:',
+             '            web_tally = getattr(web, "last_tally", None) or None\n'
+             '            if results and probe:',
              FALLBACK_TEST),
     Mutation("联网账本", "没跑过联网时把账本打成空串（`0→0` 会被读成「核了 0 个」）",
              ENGINE,
@@ -1275,8 +1277,33 @@ MUTATIONS: list[Mutation] = [
              FALLBACK_TEST),
     Mutation("联网门", "该联网却没跑时不记原因（web_skip 恒空 → 与「跑过」同形）",
              ENGINE,
-             '        web_skip = web_skip_label(need_web=need_web, web_gave=web_gave)',
+             '        web_skip = web_skip_label(need_web=need_web, web_gave=web_gave,\n'
+             '                                  web_ran=web_ran, web_hung=web_hung)',
              '        web_skip = ""',
+             FALLBACK_TEST),
+    # ---- 「并行那一路跑没跑」不许被 `return []` 掩盖（2026-12-03 复盘） ----
+    # 《城南旧事》：并行那一路 3 秒就跑了、核了 4 个页面、一个可用都没交回，
+    # 主行写成 `联网=not_needed 联网核=-`（"本地够用、一次都没跑"）。
+    Mutation("联网账", "退回只看「交回几条」：跑了但零产出 ≡ 没跑（not_needed 说反话）",
+             ENGINE,
+             '    return "preempt" if web_gave else "preempt0"',
+             '    return "preempt" if web_gave else "not_needed"',
+             FALLBACK_TEST),
+    Mutation("联网账", "「没等到」与「跑完没命中」合并成一格（处置相反却同形）",
+             ENGINE,
+             "    if web_hung:\n        return \"preempt_hang\"",
+             "    if False:\n        return \"preempt_hang\"",
+             FALLBACK_TEST),
+    Mutation("联网账", "web_ran 永远 False（跑过的那一路在账上等于没跑）",
+             ENGINE,
+             "            web_ran = True",
+             "            web_ran = False",
+             FALLBACK_TEST),
+    Mutation("联网账", "核实账只在「本地全灭」时才挂（最该复盘的那行账最空）",
+             ENGINE,
+             "        if web_tally is None and web_ran and not web_hung "
+             "and web_target is not None:",
+             "        if False:",
              FALLBACK_TEST),
 
     # ------- 召回：收手判据不许被噪声骗（2026-10-24） -------
@@ -2297,11 +2324,16 @@ MUTATIONS: list[Mutation] = [
              '        return f"{head}(+{len(names) - 6})" if len(names) > 6 else head',
              "        return head",
              WEBSEARCH_TEST),
+    # ⚠ 2026-12-03 重锚：`web_skip_label` 的判据从「交回几条」扩成
+    #   「跑没跑 + 没等到 + 交回几条」。这条突变保留原意 —— **只要本地有结果
+    #   就一口咬定「一次都没联网」**，把 preempt/preempt0/hang 三种真相全抹平。
     Mutation("名额", "`联网=` 只看 need_web、不看联网有没有真给过东西",
              ENGINE,
-             '    if not need_web:\n'
-             '        return "preempt" if web_gave else "not_needed"\n'
-             '    return ""',
+             '    if not web_ran:\n'
+             '        return "not_needed"\n'
+             '    if web_hung:\n'
+             '        return "preempt_hang"\n'
+             '    return "preempt" if web_gave else "preempt0"',
              '    return "not_needed" if not need_web else ""',
              FALLBACK_TEST),
 

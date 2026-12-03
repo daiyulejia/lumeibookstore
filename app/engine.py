@@ -317,7 +317,8 @@ def probe_ledger(tally: Optional[dict]) -> dict:
                      f"/跳过已验{tally.get('skipped', 0)}")}
 
 
-def web_skip_label(*, need_web: bool, web_gave: int) -> str:
+def web_skip_label(*, need_web: bool, web_gave: int,
+                   web_ran: bool = False, web_hung: bool = False) -> str:
     """`search.done` 里 `联网=` 那一格该填什么。
 
     这一格存在的唯一理由：**`联网发现=0` 同时对应好几件处置完全不同的事**
@@ -333,19 +334,41 @@ def web_skip_label(*, need_web: bool, web_gave: int) -> str:
 
     那为什么还要分 preempt：并行那一路**真的交回了候选**时，这一轮确实
     出去搜过（还花了 3~10 秒），写 `not_needed`（"本地有能读的结果，不必联网"）
-    就是在描述一件没发生的事。所以判据看 `web_gave`（并行那路交回几条），
-    不看 `need_web`（那是"还要不要**再**联网"）。
+    就是在描述一件没发生的事。所以判据是**两问**：先问 `web_ran`（跑没跑），
+    再问 `web_gave`（交回几条）；`need_web`（还要不要再跑）不参与这个判断。
 
     三个返回值，每个都对应一件真事：
       `""`        联网真跑了（串行那条路），结果在 `联网发现=` 里
       `preempt`   并行那一路跑的，而且**交回了候选**（不是"没跑"）
+      `preempt0`  并行那一路**跑完了、一个可用候选都没交回**（2026-12-03 新增）
+      `preempt_hang` 并行那一路**到点还没回来**，我们没等到它（2026-12-03 新增）
       `late`      本地候选正文全被判假之后补跑的那一次（2026-11-26 新增，
                   见 search() 里「本地有结果、但正文一条都读不了」那一段）
       `not_needed` 本地有可读结果，联网一次都没跑
+
+    ⚠ 为什么 `preempt0` 不能合并进 `not_needed`（2026-12-03 复盘）
+      ------------------------------------------------------------
+      判据原来只看 `web_gave`（并行那路交回几条候选）—— 这又是一个
+      **`return []` 把两种相反结局合成一笔**的地方：
+        · 压根没跑         → 0 条
+        · 跑了、核了 4 个页 → 全不是目录 → 0 条
+      两者都等于 0，于是《城南旧事》那行（本地唯一候选读不了）写成
+      `可读=0 … 联网=not_needed 联网核=-`，读起来是"本地够用，不必联网"，
+      而事实是：并行那一路 3 秒就跑了、Bing=3 百度=1、核了 4 个页面、
+      2 个已死站跳过、2 个不是目录 —— 一个可用都没有。
+      复盘的人照着 `not_needed` 走，会去查"为什么没触发联网"，
+      而真正该问的是"联网为什么一条都没命中"。
+
+    同理 `preempt_hang`（没等到）与 `preempt0`（跑完没命中）的处置相反：
+      前者要抬预算/查慢引擎，后者要换问法/换源。合并成"0 条"就都问不出来。
     """
-    if not need_web:
-        return "preempt" if web_gave else "not_needed"
-    return ""
+    if need_web:
+        return ""
+    if not web_ran:
+        return "not_needed"
+    if web_hung:
+        return "preempt_hang"
+    return "preempt" if web_gave else "preempt0"
 
 
 def web_ledger(tally: Optional[dict]) -> dict:
@@ -1170,11 +1193,20 @@ class Engine:
         #   而它排在 join **之后** —— 把已经数好的真值冲掉了。
         #   **默认值的唯一职责是"分支没赋值时兜底"，它绝对不能覆盖真值。**
         web_gave = 0
+        # 「并行那一路到底跑没跑 / 我们等到它没有」—— 两个独立的事实，
+        # 缺一个就会把"没跑"和"跑了但零命中"合成同一个 `联网=not_needed`
+        # （2026-12-03《城南旧事》）。见 `web_skip_label` 的注释。
+        web_ran = False
+        web_hung = False
         if web_thread is not None:
             web_thread.join(timeout=SEARCH_HARD_DEADLINE + 5)
             with web_box_lock:
                 web_extra = list(web_box["items"])
             web_gave = len(web_extra)
+            # ⚠ `web_ran` 必须在这里（join 之后）定，而且要区分"跑完"和"没等到"：
+            #   线程起了但还在跑 = 我们放弃了它，它的候选本轮一条都不在结果里。
+            web_ran = True
+            web_hung = web_thread.is_alive()
             if web_extra:
                 with lock:
                     raw.extend(web_extra)
@@ -1315,7 +1347,8 @@ class Engine:
         # 判据看 `web_gave`（并行那路交回几条），不是 `need_web`（还要不要再联网）。
         # ⚠ 别拿 `联网发现>0` 当证据：那一格数的是"结果里 source=web 的条数"，
         #   含库里上次抓的，2026-11-05 我自己就先被它带偏过一次。
-        web_skip = web_skip_label(need_web=need_web, web_gave=web_gave)
+        web_skip = web_skip_label(need_web=need_web, web_gave=web_gave,
+                                  web_ran=web_ran, web_hung=web_hung)
         if discover and need_web and not already_web:
             web = self._find_source(DISCOVER_SOURCE)
             # 联网兜底也是**串行**加在后面的，同样得看总预算 ——
@@ -1393,6 +1426,23 @@ class Engine:
             # 不记的话，它和"联网了但没找到"在 search.done 里一模一样，
             # 复盘时会去查搜索引擎，而真正的原因是一个开关。
             web_skip = "disabled"
+
+        # ---- 并行那一路的**核实账**，不能只在「本地全灭」时才挂 ----
+        # 线上《城南旧事》（2026-12-03）原样：
+        #   09:22:34 search.web.preempt 已等=1.5s
+        #   09:22:36 联网候选: 去重前=4 取=4 各引擎=Bing=3 百度=1
+        #   09:22:37 联网核实账: 候选=4 命中=0 … 不是目录=2(…) 已死站跳过=2
+        #   09:22:38 search.done … 联网=not_needed 联网核=-
+        # 上一行刚核了 4 个页面，下一行的 `联网核=` 却是 `-`（"没跑过"）——
+        # 因为 `web_tally` 只在「本地全灭 → 走 preempt 分支」里赋值，
+        # 而这一轮本地**有**一个能开目录的候选（need_web=False），于是那段
+        # 整个被跳过。结果就是：**最该被复盘的那一行（本地交不出可读、
+        # 联网也全灭）恰恰是账最空的一行**。
+        # ⚠ 只在线程**跑完**时读 `last_tally`：还在跑时读到的是上一轮的值，
+        #   那是把旧账当新账（`web_hung` 就是"没等到"）。读不到就保持 None（打 `-`），
+        #   不补 0。
+        if web_tally is None and web_ran and not web_hung and web_target is not None:
+            web_tally = getattr(web_target, "last_tally", None) or None
 
         if sample and results:
             sb = budget_slice(t_start, SAMPLE_BUDGET)

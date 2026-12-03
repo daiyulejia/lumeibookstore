@@ -211,19 +211,25 @@ def _run() -> int:
         ok(f"`web_gave = 0` 在第 {l_def} 行、join 在第 {l_join} 行（默认值在真值之前）")
 
     # -----------------------------------------------------------------
-    section("4. `联网=` 的三态（纯函数）")
+    section("4. `联网=` 的五态（纯函数）")
+    # ⚠ 2026-12-03 补的 `web_ran` / `web_hung`：原来只有"交回几条"一个判据，
+    #   「跑了但一条可用都没交回」和「压根没跑」同为 0 条 → 都落 not_needed。
+    #   《城南旧事》那行 `可读=0 联网=not_needed` 就是这么来的。
     lab = E.web_skip_label
     cases = [
-        (False, 1, "preempt", "并行兜底交了 1 条 → 不能说「一次都没跑」"),
-        (False, 0, "not_needed", "本地够用、联网没给东西"),
-        (True, 0, "", "串行联网真跑了"),
+        (False, True, False, 1, "preempt", "并行兜底交了 1 条 → 不能说「一次都没跑」"),
+        (False, True, False, 0, "preempt0", "跑了、零候选 → 不许说成「不必联网」"),
+        (False, True, True, 0, "preempt_hang", "没等到它 ≠ 跑完没命中（处置相反）"),
+        (False, False, False, 0, "not_needed", "本地够用、联网一次没跑"),
+        (True, False, False, 0, "", "串行联网真跑了"),
     ]
-    for need, gave, want, why in cases:
-        got = lab(need_web=need, web_gave=gave)
+    for need, ran, hung, gave, want, why in cases:
+        got = lab(need_web=need, web_ran=ran, web_hung=hung, web_gave=gave)
         if got == want:
-            ok(f"web_skip_label({need},{gave})={got!r} —— {why}")
+            ok(f"web_skip_label({need},{ran},{hung},{gave})={got!r} —— {why}")
         else:
-            bad(f"web_skip_label({need},{gave})={got!r}，应为 {want!r} —— {why}")
+            bad(f"web_skip_label({need},{ran},{hung},{gave})={got!r}，"
+                f"应为 {want!r} —— {why}")
 
     # -----------------------------------------------------------------
     section("5. 「正文全判假 → 补联网」的两道守卫（源码级）")

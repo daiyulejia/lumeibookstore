@@ -740,18 +740,103 @@ def _run() -> int:
             f"web_skip={st19.get('web_skip')!r}")
 
     lab = E.web_skip_label
+    # --------------------------------------------------------------
+    section("11. 并行那路跑了、零候选交回 → 不许说「本地够用、不必联网」")
+    # 2026-12-03 本机 8000《城南旧事》原样（真机复现，两轮一致）：
+    #   09:22:32 search.start 书名=城南旧事
+    #   09:22:33 自有来源 www.axxsw.net 回了限速页（要求间隔 30 秒）…本次不记账
+    #   09:22:34 search.web.preempt 关键词=城南旧事 已等=1.5s
+    #   09:22:36 联网候选: 去重前=4 取=4 各引擎=Bing=3 百度=1
+    #   09:22:37 联网核实账: 候选=4 命中=0 不是目录=2(…) 已死站跳过=2
+    #   09:22:38 search.done 候选=1 确切=0 可读=0 联网发现=0
+    #            联网=not_needed 联网核=-
+    # 两处账在说反话：
+    #   ① 并行那一路 3 秒就跑了、还真去核了 4 个页面，主行却写
+    #      `not_needed` —— 那一格的定义是「本地有可读结果，联网一次都没跑」；
+    #   ② 上一行刚核了 4 个，本行 `联网核=-`（"没跑过"）。
+    # 根因是 `web_tally` 只在「本地全灭 → 走 preempt 分支」里赋值，而这一轮
+    # 本地**有**一个能开目录的候选（need_web=False）→ 那段整个被跳过。
+    # 结果：**最该被复盘的那一行（本地交不出可读、联网也全灭）账最空**。
+    class SlowTocSrc(FakeTocSrc):
+        """本地结果**晚于**并行预取到达 —— 线上《城南旧事》的时序。
+
+        预取的门是「还没有任何东西推给前端」（`not streamed`）：本地第一条
+        只要在阈值前就出来，预取根本不会发起。线上那一轮是 axxsw 回限速页、
+        其余源空手，到 1.5s 前端仍什么都没有 → 预取起跑；随后 registry 才
+        交出那条「目录能开、正文读不了」的候选。所以这里必须让本地源慢一点，
+        否则测到的是另一条路（串行联网），断言等于空转。
+        """
+        name = "slowtoc"
+
+        def search(self, kw):
+            time.sleep(0.6)
+            return super().search(kw)
+
+    _old_preempt11 = getattr(E, "SEARCH_WEB_PREEMPT", 1.5)
+    E.SEARCH_WEB_PREEMPT = 0.05
+    web13 = FakeWebNothing()
+    # 假的核实账：4 个候选、一个都没命中、2 个不是目录、2 个已死站。
+    # 这里不用真 discovery（它要发网络请求），测的是**引擎有没有把它挂上**。
+    web13.last_tally = {"cands": 4, "hit": [], "fetch_fail": [],
+                        "not_toc": ["micnn.com"],
+                        "skipped_dead": ["fanqienovel.com", "x.com"],
+                        "engines": {"bing": 3, "baidu": 1}}
+    st20: dict = {}
+    try:
+        run_case([SlowTocSrc(), web13], discover=True, stats=st20,
+                 probe=True, sample=True)
+    finally:
+        E.SEARCH_WEB_PREEMPT = _old_preempt11
+
+    if web13.calls >= 1:
+        ok(f"并行那一路确实跑了（web 被调 {web13.calls} 次）")
+    else:
+        bad("并行那一路没跑 —— 这个场景没构造出来，下面的断言等于空转")
+    if st20.get("web_skip") == "preempt0":
+        ok("跑了但零候选 → 联网=preempt0（没有说成「本地够用、不必联网」）")
+    else:
+        bad(f"并行那路跑了、交了 0 条，web_skip={st20.get('web_skip')!r} "
+            f"—— 应为 preempt0；写成 not_needed 就是在描述一件没发生的事")
+    if st20.get("web_verify"):
+        ok(f"联网核非空（{E.web_ledger(st20.get('web_verify'))}）")
+    else:
+        bad(f"web_verify={st20.get('web_verify')!r} —— 核了 4 个页面却打 `-`，"
+            f"复盘会以为这一轮压根没出去找")
+
+    # 反向 ①：本地第 0 秒就有**可读**结果、预取压根没起 → 必须还是 not_needed。
+    # 少了这一条，「跑过就写 preempt0」会把每一次正常搜索都写成"联网全灭"。
+    _old_preempt12 = getattr(E, "SEARCH_WEB_PREEMPT", 1.5)
+    E.SEARCH_WEB_PREEMPT = 999.0
+    web14 = FakeWebNothing()
+    st21: dict = {}
+    try:
+        run_case([FakeTocGoodSrc(), web14], discover=True, stats=st21,
+                 probe=True, sample=True)
+    finally:
+        E.SEARCH_WEB_PREEMPT = _old_preempt12
+    if web14.calls == 0 and st21.get("web_skip") == "not_needed":
+        ok("本地够用、预取没起 → 仍是 not_needed（preempt0 不是万金油）")
+    else:
+        bad(f"本地可读、预取也没起，却联网 {web14.calls} 次、"
+            f"web_skip={st21.get('web_skip')!r} —— 应为 0 次 + not_needed")
+
+    section("12. `联网=` 的纯函数：五种结局必须是五个值")
     cases = [
-        (False, 2, "preempt", "联网交回 2 条 → 不能说「不需要联网」"),
-        (False, 0, "not_needed", "本地够用、联网一条没给 → not_needed"),
-        (True, 0, "", "联网真跑了（串行）→ 空串"),
-        (True, 3, "", "串行联网也交回了 → 仍然是空串，别改成 preempt"),
+        (False, False, False, 0, "not_needed", "真没跑（本地够用）"),
+        (False, True, False, 0, "preempt0", "跑了、零候选（2026-12-03《城南旧事》）"),
+        (False, True, False, 2, "preempt", "跑了、交回 2 条"),
+        (False, True, True, 0, "preempt_hang", "没等到它（与「跑完没命中」处置相反）"),
+        (True, False, False, 0, "", "串行联网跑了 → 空串"),
+        (True, False, False, 3, "", "串行也交回了 → 仍是空串，别改成 preempt"),
     ]
-    for need, gave, want, why in cases:
-        got = lab(need_web=need, web_gave=gave)
+    for need, ran, hung, gave, want, why in cases:
+        got = lab(need_web=need, web_ran=ran, web_hung=hung, web_gave=gave)
         if got == want:
-            ok(f"web_skip_label({need},{gave})={got!r} —— {why}")
+            ok(f"web_skip_label(need={need},ran={ran},hung={hung},gave={gave})="
+               f"{got!r} —— {why}")
         else:
-            bad(f"web_skip_label({need},{gave})={got!r}，应为 {want!r} —— {why}")
+            bad(f"web_skip_label(need={need},ran={ran},hung={hung},gave={gave})="
+                f"{got!r}，应为 {want!r} —— {why}")
 
     print("\n" + "=" * 62)
     print(f"通过 {ok_n} · 失败 {bad_n}")
