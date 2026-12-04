@@ -789,6 +789,22 @@ _loaded = False
 #   母题「一个词只许指一件事」（11-26/11-30 各栽一次）。改成记"从什么时候开始
 #   一条都没出"，单位只有一个：分钟。
 YIELD_DEAD_MIN = 90.0     # 连续零产出超过 90 分钟才算「长期」（≈3 轮刷新）
+# ⚠⚠ 「长期零产出」这份账**原来只有读者、没有执行者**（2026-12-04 复盘结清）：
+#   它被 `ranks.blank` 报出来、被 `zero_yield_report()` 交出去、被页脚扣掉，
+#   但**没有一个地方因此少发一个请求**。线上实测：384g 连续零产出 2830 分钟
+#   （47 小时），每 30 分钟仍被按 5 个类目各打一次 ≈ **240 请求/天，零收益**。
+#   而同一轮里「抓取失败」的 hodei 是有停手通道的（熔断器 120/240 分钟）——
+#   两类「这一轮没出东西」两种待遇，偏偏零产出这一类是**结构性改版**，
+#   比抖动更不该高频重试。
+#
+#   所以：超过 `YIELD_DEAD_MIN` 后从"每轮都问"降到"每 `YIELD_PROBE_MIN` 分钟探测一次"。
+#   ⚠ 这不是永久拉黑（11-17「只进不出」栽过一次）：源始终留在名单里，
+#     探测到一条就 `since=0`、立刻恢复全速。
+YIELD_PROBE_MIN = 120.0   # 长期零产出后的探测间隔（≈每 4 轮问一次）
+# kind -> 本轮有几个源因为「探测间隔没到」被跳过。`refresh()` 用它把
+# "我们自己决定这轮不问"和"抓了但是空的"分开 —— 混成一笔就是 11-16 那个
+# 「本地保护记成远端故障」的老坑。
+_PROBE_SKIPS: dict[str, int] = {}
 _YIELD_KEY = "__yield__"  # 落盘时的保留键（旧版本读到会当未知 kind 跳过）
 # key -> {"since": 本轮连续零产出的起点(0=正在出条), "last": 上一次解析出的条数,
 #         "at": 最近一次记账时刻, "kind": 最近一次记在哪个类目上}
@@ -802,6 +818,49 @@ def _zero_minutes(rec: dict[str, Any], now: Optional[float] = None) -> float:
         return 0.0
     return max(0.0, ((now if now is not None else time.time()) - since) / 60.0)
 
+
+
+def _probe_hold(key: str) -> Optional[int]:
+    """这个源这一轮该不该跳过。返回 `None` = 照常抓；返回分钟数 = 跳过并点名。
+
+    只在「连续零产出已过 `YIELD_DEAD_MIN`」且「距上次实际抓取还没过
+    `YIELD_PROBE_MIN`」时跳过。两个条件都用**记过的墙钟**判，不看轮次 ——
+    "连续 N 轮"这个单位在本文件里已经坑过一次（见 `YIELD_DEAD_MIN` 的注释：
+    一个源供 5 个类目，一轮记 5 笔，门槛会随源供的类目数变义）。
+
+    ⚠ 判据依赖 `rec["at"]`（上一次**真的抓了**的时刻）。跳过的轮次不更新它，
+      所以时间一到自然放行 —— 不需要额外的"下一轮别忘了问"标记。
+    """
+    now = time.time()
+    with _lock:
+        rec = _YIELD.get(key)
+        if not rec:
+            return None
+        dead_min = _zero_minutes(rec, now)
+        if dead_min < YIELD_DEAD_MIN:
+            return None                 # 抖一两次不算长期，照抓（对照组）
+        last_at = float(rec.get("at") or 0.0)
+        if not last_at:
+            return None                 # 没记过抓取时刻 = 无法判间隔，宁可抓
+        held_min = (now - last_at) / 60.0
+        if held_min >= YIELD_PROBE_MIN:
+            return None                 # 到点了：这一轮去探一次
+        return int(dead_min)
+
+
+def _note_probe_skip(kind: str) -> None:
+    with _lock:
+        _PROBE_SKIPS[kind] = int(_PROBE_SKIPS.get(kind) or 0) + 1
+
+
+def _reset_probe_skips() -> None:
+    with _lock:
+        _PROBE_SKIPS.clear()
+
+
+def _pdfs_get(kind: str) -> int:
+    with _lock:
+        return int(_PROBE_SKIPS.get(kind) or 0)
 
 
 def _load_from_disk() -> None:
@@ -1025,6 +1084,18 @@ def _fetch_source(src: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     #   现在两边各记一本账（见 `_breaker_key`）：它挂了，榜单也不再等它。
     if not HEALTH.allows(_breaker_key(src["key"])):
         _log.info("%s 熔断中，%s 这一轮跳过", src["key"], kind)
+        return []
+
+    # ⚠ 「长期零产出」也是要停手的，而且必须**点名**（见 `YIELD_PROBE_MIN`）。
+    #   原来这里只有熔断一条通道：抓取失败的源会停手，页面 200 但模板改版的源
+    #   永远不会 —— 而后者才是"结构性死亡"，更不该每 30 分钟去撞一次。
+    #   跳过时**不更新** `rec["at"]`，所以到点自然放行；出条则 `since=0` 恢复全速。
+    held_min = _probe_hold(src["key"])
+    if held_min is not None:
+        _note_probe_skip(kind)
+        _log.info("%s 长期零产出 %d 分钟，%s 这一轮不重试"
+                  "（每 %d 分钟探测一次，出条即恢复）",
+                  src["key"], held_min, kind, int(YIELD_PROBE_MIN))
         return []
 
     # ⚠ 一个来源要不要走 memo，只在**这一处**决定（读写共用这个变量）。
@@ -1328,7 +1399,8 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
         if not (_CACHE.get(k) and now - _CACHE[k][0] < _TTL)
     ]
 
-    ok, failed, skipped = 0, 0, len(want) - len(targets)
+    ok, failed, skipped, held = 0, 0, len(want) - len(targets), 0
+    _reset_probe_skips()            # 这一轮的"按探测间隔跳过"从零数
 
     def _one(k: str) -> Optional[bool]:
         """抓一类。返回 True=成功 / False=失败 / None=跳过（别人正在抓）。"""
@@ -1345,6 +1417,14 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
                 with _lock:
                     _CACHE[k] = (time.time(), items)
                 return True
+            # ⚠ 空结果有两种，处置相反（11-16「我们自己的保护 ≠ 远端故障」）：
+            #   · 声明支持的源**全被**按探测间隔跳过 → 是我们决定这轮不问（"hold"）；
+            #   · 真去抓了、抓回来是空的 → 失败。
+            #   混成一笔的话，零产出源一停手，收尾账就变成"失败=5"，
+            #   读起来像"五个榜全挂了"，而我们其实一个请求都没发。
+            decl = len([s for s in _SOURCES if k in s["kinds"]])
+            if decl and _pdfs_get(k) >= decl:
+                return "hold"       # type: ignore[return-value]
             # 抓到空：多半是站点抽风。不覆盖旧缓存，计入 failed。
             return False
         except Exception as e:  # noqa: BLE001
@@ -1387,6 +1467,8 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
     for r in done.values():
         if r is None:
             skipped += 1
+        elif r == "hold":
+            held += 1
         elif r:
             ok += 1
         else:
@@ -1396,6 +1478,10 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
         _save_to_disk()
     return {
         "ok": ok, "failed": failed, "skipped": skipped,
+        # 「按探测间隔跳过」单列一格：它不是失败，也不该藏在「跳过」里
+        # （那个词已经被"别人正在抓"占了）。收尾账必须写出来，否则
+        # 一类榜单停止更新会看起来像"一切正常"——这正是 12-01 藏了 170 轮的病。
+        "held": held,
         "pending": len(pending), "pending_kinds": pending,
         "targets": targets, "elapsed": round(time.time() - started, 2),
         # 「成功 7 / 失败 0」不等于"七个榜都是新鲜的"：某个源可能页面 200、
@@ -1438,6 +1524,10 @@ def log_summary(rep: dict[str, Any], source: str = "sched",
         触发=source,
         成功=_v(rep.get("ok")), 失败=_v(rep.get("failed")),
         跳过=_v(rep.get("skipped")),
+        # 「零产出停手」是本轮**我们自己决定不问**的类目数（见 `YIELD_PROBE_MIN`）。
+        # 不写这一格，384g 那种源一停手，收尾账就从"成功 7"变成"成功 2 失败 5"
+        # 或者更糟 —— 静默变成"成功"，两种都属于"沉默地收手"。
+        零产出跳过=_v(rep.get("held")),
         没跑完=_v(rep.get("pending")),
         # 「没跑完」和「谁没跑完」必须同一行：只报个数的话，
         # 运维还得去翻另一行才知道少了哪一类。

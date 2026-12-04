@@ -1271,6 +1271,145 @@ def main() -> int:
         ranks.fetch_text = _ok_fetch
     ranks._YIELD.clear()
 
+    # -----------------------------------------------------------------
+    print("== V. 长期零产出要**停手**（只报不处置 = 白打 240 请求/天）==")
+    # 2026-12-04 实测：`ranks.blank` 把 384g 报了 2830 分钟，而它每 30 分钟
+    # 仍被按 5 个类目各打一次。判据抓到了、日志写了、页脚扣了 —— 但没有
+    # 一个地方因此**少发一个请求**。抓取失败那条路有熔断，这条路什么都没有。
+    # 修法：过 90 分钟后降到每 120 分钟探测一次（不是永久拉黑，出条即恢复）。
+    import logging as _lg2  # noqa: PLC0415
+
+    class _Cap2(_lg2.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines: list[str] = []
+
+        def emit(self, rec):
+            self.lines.append(rec.getMessage())
+
+    # --- V1~V4 纯逻辑：四个分支逐个钉（缺一个就会有一种源被误停手）---
+    ranks._YIELD.clear()
+    now_t = time.time()
+    ranks._YIELD["v_deep"] = {"since": now_t - 200 * 60, "last": 0,
+                              "at": now_t - 10 * 60, "kind": "allvisit"}
+    check("长期零产出 + 刚抓过 → 这一轮停手（返回已零产出分钟数）",
+          ranks._probe_hold("v_deep") == 200)
+    # 反向 1：**没到** 90 分钟不许停手（抖一两次就停手会把能活的源打死）
+    ranks._YIELD["v_near"] = {"since": now_t - 20 * 60, "last": 0,
+                              "at": now_t - 10 * 60, "kind": "allvisit"}
+    check("零产出才 20 分钟 → 照抓（不许提前停手）",
+          ranks._probe_hold("v_near") is None)
+    # 反向 2：到了探测间隔必须放行，否则就是永久拉黑（11-17 栽过）
+    ranks._YIELD["v_due"] = {"since": now_t - 200 * 60, "last": 0,
+                             "at": now_t - 130 * 60, "kind": "allvisit"}
+    check("已过探测间隔（130 分钟）→ 放行去探一次（不是永久拉黑）",
+          ranks._probe_hold("v_due") is None)
+    # 反向 3：没有「上次抓取时刻」就无法判间隔 → 宁可抓
+    ranks._YIELD["v_noat"] = {"since": now_t - 200 * 60, "last": 0,
+                              "at": 0, "kind": "allvisit"}
+    check("没有上次抓取时刻 → 照抓（判不了间隔就别猜）",
+          ranks._probe_hold("v_noat") is None)
+    check("没记过的源不受影响", ranks._probe_hold("v_unknown") is None)
+
+    # --- V5 端到端：真的不发请求了吗？账记对了吗？---
+    saved_sources = ranks._SOURCES
+    saved_fetch = ranks.fetch_text
+    calls: list[str] = []
+
+    def _vparser(html, kind):
+        # 用 `calls` 决定这一轮出几条：先 0 条（造"零产出"），复活那轮出 1 条。
+        # 必须返回真正的条目 dict —— 返回字符串列表会在 `_interleave()` 里
+        # 抛 `'str' object has no attribute 'get'`，然后被 `refresh()` 吞成
+        # "refresh 失败"（第一版就这么写的，断言看到的是 failed=1）。
+        if not calls:
+            return []
+        return [{"title": "V书", "author": "", "url": "http://vsrc.example/1",
+                 "source": "vsrc", "source_display": "V站"}]
+
+    ranks._SOURCES = [{"key": "vsrc", "display": "V站",
+                       "url": "http://vsrc.example/top.html",
+                       "kinds": ["allvisit"], "parser": _vparser}]
+
+    def _vfetch(url, **kw):
+        calls.append("hit")
+        return "<html></html>"
+
+    ranks.fetch_text = _vfetch
+    cap2 = _Cap2()
+    _lg2.getLogger("novel.ranks").addHandler(cap2)
+    _lg2.getLogger("novel.ranks").setLevel(_lg2.INFO)
+    try:
+        ranks.clear_cache()
+        ranks._YIELD.clear()
+        ranks._YIELD["vsrc"] = {"since": time.time() - 200 * 60, "last": 0,
+                                "at": time.time() - 10 * 60, "kind": "allvisit"}
+        calls.clear()
+        rep1 = ranks.refresh(kinds_=["allvisit"])
+        print(f"     停手那一轮：{rep1}")
+        check("长期零产出的源这一轮**一个请求都没发**", calls == [],
+              f"实际发了 {len(calls)} 次")
+        check("账上记成「零产出跳过」，不是「失败」（后者会被读成整类榜挂了）",
+              rep1.get("held") == 1 and rep1.get("failed") == 0)
+        hop = [x for x in cap2.lines if "长期零产出" in x]
+        check("跳过要点名（不沉默地收手）",
+              bool(hop) and "vsrc" in hop[0] and "不重试" in hop[0])
+        check("点名行说清多久探测一次（运维能算下次什么时候问）",
+              bool(hop) and "探测一次" in hop[0])
+
+        # 到探测间隔 → 必须真的去抓（第二段反向：不能一停就再不来）
+        ranks._YIELD["vsrc"]["at"] = time.time() - 130 * 60
+        calls.clear()
+        rep2 = ranks.refresh(kinds_=["allvisit"])
+        check("到探测间隔就真的去探一次", len(calls) == 1, f"实际 {len(calls)} 次")
+        check("探测那轮不再算「零产出跳过」", rep2.get("held") == 0)
+
+        # 探测到东西 → 立刻恢复全速（下一轮马上又抓，不用等 120 分钟）
+        calls.clear()
+        ranks._YIELD["vsrc"]["at"] = time.time() - 130 * 60
+        # 先让 parser 出 1 条（calls 在 fetch 时被 append，此时长度 1）
+        rep3 = ranks.refresh(kinds_=["allvisit"])
+        check("出条即复活：产出账清零",
+              ranks.zero_yield_report() == [], f"{ranks.zero_yield_report()}")
+        calls.clear()
+        rep4 = ranks.refresh(kinds_=["allvisit"])
+        check("复活后立刻恢复全速（下一轮照抓，不是每 120 分钟一次）",
+              len(calls) == 1, f"实际 {len(calls)} 次")
+        check("复活那轮正常记成功", rep4.get("ok") == 1)
+    finally:
+        ranks._SOURCES = saved_sources
+        ranks.fetch_text = saved_fetch
+        _lg2.getLogger("novel.ranks").removeHandler(cap2)
+        ranks._YIELD.clear()
+        ranks._reset_probe_skips()      # 别把这一轮的"跳过计数"漏给后面的组
+        ranks.clear_cache()
+
+    # --- V6 账本里必须有这一格（不然停手了也看不出来）---
+    import logging as _lg3  # noqa: PLC0415
+
+    class _Cap3(_lg3.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines: list[str] = []
+
+        def emit(self, rec):
+            self.lines.append(rec.getMessage())
+
+    cap3 = _Cap3()
+    _lg3.getLogger("novel.ranks").addHandler(cap3)
+    _lg3.getLogger("novel.ranks").setLevel(_lg3.INFO)
+    try:
+        ranks.log_summary({"ok": 2, "failed": 0, "skipped": 0, "held": 5,
+                           "pending": 0, "pending_kinds": [], "elapsed": 1.0,
+                           "zero_yield": [{"key": "384g", "minutes": 2830}]},
+                          source="sched")
+    finally:
+        _lg3.getLogger("novel.ranks").removeHandler(cap3)
+    vline = next((x for x in cap3.lines if x.startswith("ranks.refresh")), "")
+    print(f"     账本样例：{vline}")
+    check("收尾账有一格 `零产出跳过=`", "零产出跳过=5" in vline)
+    check("同一行仍保留零产出源点名（停手≠从账上消失）",
+          "零产出源=384g×2830分钟" in vline)
+
     # 位置闸门：`_note_yield` 必须排在 parser 调用**之后**。
     # 挪回 `_note_ok` 旁边（解析之前）就等于又在数"HTTP 是不是 200" ——
     # 今天这个 bug 就是这么来的，而那时上面所有断言依然是绿的。

@@ -581,6 +581,43 @@ MUTATIONS: list[Mutation] = [
              '            payload[_YIELD_KEY] = {}',
              RANKS_TEST),
 
+    # ------------- 长期零产出必须「停手」（tools/test_ranks.py V）-------------
+    # 2026-12-04：`ranks.blank` 把 384g 报了 2830 分钟，而它每 30 分钟仍被
+    # 按 5 个类目各打一次（≈240 请求/天、零收益）。判据**报得出、处置没做**——
+    # 这跟 11-27「记了 58 次、全仓零读取」是同一个母题的镜像形态：
+    # 那边是没人读，这边是没人执行。"判中"等于没判。
+    Mutation("零产出停手", "停手判据拆掉（回到每轮都白打 = 今天这个 bug 本身）",
+             RANKS,
+             '    held_min = _probe_hold(src["key"])',
+             '    held_min = None',
+             RANKS_TEST),
+    Mutation("零产出停手", "不看「已零产出多久」就停手（抖一次就把能活的源打死）",
+             RANKS,
+             "        if dead_min < YIELD_DEAD_MIN:",
+             "        if False:",
+             RANKS_TEST),
+    Mutation("零产出停手", "到了探测间隔也不放行（永久拉黑，源永远回不来）",
+             RANKS,
+             "        if held_min >= YIELD_PROBE_MIN:",
+             "        if False:",
+             RANKS_TEST),
+    Mutation("零产出停手", "停手只写 debug（= 沉默地收手，复盘时看不见）",
+             RANKS,
+             '        _log.info("%s 长期零产出 %d 分钟，%s 这一轮不重试"',
+             '        _log.debug("%s 长期零产出 %d 分钟，%s 这一轮不重试"',
+             RANKS_TEST),
+    Mutation("零产出停手", "「我们不问」记成「抓失败了」（五类榜全挂的假警报）",
+             RANKS,
+             '                return "hold"       # type: ignore[return-value]',
+             "                return False",
+             RANKS_TEST),
+    Mutation("零产出停手", "账本去掉 `零产出跳过=`（停手了但账上读不出来）",
+             RANKS,
+             '        零产出跳过=_v(rep.get("held")),',
+             '        # 零产出跳过=_v(rep.get("held")),',
+             RANKS_TEST),
+
+
     # ------------- 定时刷新的账必须进 app.log（tools/test_sched.py F / test_ranks.py ⑤）------
     # 2026-12-02：本机实例 216 轮刷新，`logs/app.log` 里 `[ranks]/[sched]` **0 行**、
     # `ranks.refresh` **0 条** —— 218 行「榜单刷新完成」全在
