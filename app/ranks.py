@@ -858,7 +858,8 @@ def _reset_probe_skips() -> None:
         _PROBE_SKIPS.clear()
 
 
-def _pdfs_get(kind: str) -> int:
+def _probe_skips_of(kind: str) -> int:
+    """这一轮这个类目有几个源被「探测间隔」跳过（读 `_PROBE_SKIPS`）。"""
     with _lock:
         return int(_PROBE_SKIPS.get(kind) or 0)
 
@@ -1423,7 +1424,7 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
             #   混成一笔的话，零产出源一停手，收尾账就变成"失败=5"，
             #   读起来像"五个榜全挂了"，而我们其实一个请求都没发。
             decl = len([s for s in _SOURCES if k in s["kinds"]])
-            if decl and _pdfs_get(k) >= decl:
+            if decl and _probe_skips_of(k) >= decl:
                 return "hold"       # type: ignore[return-value]
             # 抓到空：多半是站点抽风。不覆盖旧缓存，计入 failed。
             return False
