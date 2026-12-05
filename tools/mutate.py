@@ -616,6 +616,18 @@ MUTATIONS: list[Mutation] = [
              '        零产出跳过=_v(rep.get("held")),',
              '        # 零产出跳过=_v(rep.get("held")),',
              RANKS_TEST),
+    # 2026-12-05：门槛改成了分钟，**放行却还是按类目各判一次**（12-01 的同一个单位错误）。
+    # 384g 供 5 个类目、刷新 3 类并发 → 一个间隔放行 2 次，实测 2 个请求。
+    Mutation("零产出停手", "放行不写占位（一个源按类目各放行一次 = 今天这个 bug 本身）",
+             RANKS,
+             '            rec["at"] = now             # 占位：这个间隔只放行**一个**类目',
+             "            pass                        # 占位拆掉",
+             RANKS_TEST),
+    Mutation("零产出停手", "账本只写类目数、丢掉源次数（省了 5 个请求，账上写 0）",
+             RANKS,
+             '        零产出停源=_v(rep.get("held_sources")),',
+             '        # 零产出停源=_v(rep.get("held_sources")),',
+             RANKS_TEST),
 
 
     # ------------- 定时刷新的账必须进 app.log（tools/test_sched.py F / test_ranks.py ⑤）------

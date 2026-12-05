@@ -1383,6 +1383,87 @@ def main() -> int:
         ranks._reset_probe_skips()      # 别把这一轮的"跳过计数"漏给后面的组
         ranks.clear_cache()
 
+    # --- V7 一个源供多个类目：一个间隔只许放行**一个**类目 ---
+    # 2026-12-05 实测：`_probe_hold()` 是**按类目各判一次**的，而一个源常供多个
+    # 类目（384g 供 5 个），刷新又是 3 类并发 —— 放行后要等抓完解析完才更新
+    # `rec["at"]`，那 1~3 秒窗口里同一批的第二个类目读到旧 `at` 又放行一次。
+    # 假网络 0.35s 延迟下单轮实测打 **2 个请求**（allvisit + allvote），
+    # 而注释写的是"每 120 分钟探测一次"。
+    # 旧判据全用"只声明 1 个类目"的测试源 → 这条路径一次都没被测过。
+    import threading as _th  # noqa: PLC0415
+
+    # (a) 纯逻辑 + 栅栏：三个线程**同时**进 `_probe_hold`，只许一个拿到放行。
+    #     用栅栏而不是 sleep —— 11-23 的教训："桩要等状态，不是等时长"，
+    #     否则调度一变，三个线程天然串行，用例会被"自己人先跑完"喂绿。
+    ranks._YIELD.clear()
+    ranks._YIELD["vm2"] = {"since": time.time() - 200 * 60, "last": 0,
+                            "at": time.time() - 130 * 60, "kind": "allvisit"}
+    gate = _th.Barrier(3)
+    got: list[object] = []
+    g_lock = _th.Lock()
+
+    def _race():
+        gate.wait()
+        r = ranks._probe_hold("vm2")
+        with g_lock:
+            got.append(r)
+
+    _rs = [_th.Thread(target=_race) for _ in range(3)]
+    for _t in _rs:
+        _t.start()
+    for _t in _rs:
+        _t.join(timeout=5)
+    passed = [x for x in got if x is None]
+    helds = [x for x in got if isinstance(x, int)]
+    check("三个类目同时到点 → 只有 1 个被放行（一个源不是一个类目）",
+          len(passed) == 1 and len(helds) == 2, f"放行 {len(passed)} 个 / 跳过 {len(helds)} 个")
+    # (b) 反向：还没到长期门槛时**不许占位**（抖一两次就占位会把能活的源饿死）
+    ranks._YIELD["vm3"] = {"since": time.time() - 20 * 60, "last": 0,
+                            "at": time.time() - 130 * 60, "kind": "allvisit"}
+    at_before = ranks._YIELD["vm3"]["at"]
+    r1 = ranks._probe_hold("vm3")
+    r2 = ranks._probe_hold("vm3")
+    check("零产出未过门槛 → 连调两次都照抓，且不写占位",
+          r1 is None and r2 is None and ranks._YIELD["vm3"]["at"] == at_before)
+    # (c) 反向：过了间隔必须放行一次，**并且只放行一次**（占位不能把"下一轮别忘了问"吃掉）
+    ranks._YIELD["vm4"] = {"since": time.time() - 200 * 60, "last": 0,
+                            "at": time.time() - 130 * 60, "kind": "allvisit"}
+    r3 = ranks._probe_hold("vm4")
+    r4 = ranks._probe_hold("vm4")
+    check("到间隔 → 第一次放行、紧接着第二次跳过（占位真的推进了 at）",
+          r3 is None and isinstance(r4, int), f"第一次={r3} 第二次={r4}")
+
+    # (d) 端到端：真跑一轮 3 类目的刷新，数请求次数（0.4s 延迟张开并发窗口）
+    saved_sources2 = ranks._SOURCES
+    saved_fetch2 = ranks.fetch_text
+    multi_calls: list[str] = []
+
+    def _mfetch(url, **kw):
+        multi_calls.append(url)
+        time.sleep(0.4)
+        return "<html></html>"
+
+    ranks._SOURCES = [{"key": "vmulti", "display": "V多类目",
+                       "url": "http://vmulti.example/{kind}.html",
+                       "kinds": ["allvisit", "allvote", "goodnum"],
+                       "parser": lambda html, kind: []}]
+    ranks.fetch_text = _mfetch
+    try:
+        ranks.clear_cache()
+        ranks._YIELD.clear()
+        ranks._YIELD["vmulti"] = {"since": time.time() - 200 * 60, "last": 0,
+                                   "at": time.time() - 130 * 60, "kind": "allvisit"}
+        multi_calls.clear()
+        ranks.refresh(kinds_=["allvisit", "allvote", "goodnum"])
+        check("一轮 3 类目刷新只发 1 个请求（旧行为是 2~3 个）",
+              len(multi_calls) == 1, f"实际 {len(multi_calls)} 次：{multi_calls}")
+    finally:
+        ranks._SOURCES = saved_sources2
+        ranks.fetch_text = saved_fetch2
+        ranks._YIELD.clear()
+        ranks._reset_probe_skips()
+        ranks.clear_cache()
+
     # --- V6 账本里必须有这一格（不然停手了也看不出来）---
     import logging as _lg3  # noqa: PLC0415
 
@@ -1399,16 +1480,41 @@ def main() -> int:
     _lg3.getLogger("novel.ranks").setLevel(_lg3.INFO)
     try:
         ranks.log_summary({"ok": 2, "failed": 0, "skipped": 0, "held": 5,
+                           "held_sources": 5,
                            "pending": 0, "pending_kinds": [], "elapsed": 1.0,
                            "zero_yield": [{"key": "384g", "minutes": 2830}]},
                           source="sched")
+        # 第二种形态（2026-12-05 线上实测就是这个）：384g 5 个类目全停手，
+        # 但同一轮落霞/笔趣阁照样出条 → 没有一个类目"全停手" → held=0。
+        # 只写 `零产出跳过=0` / 丢掉 `零产出停源=`，这一行读起来就是
+        # "一切正常、一个请求都没省"，而实际上省了 5 个源次。
+        ranks.log_summary({"ok": 7, "failed": 0, "skipped": 0, "held": 0,
+                           "held_sources": 5,
+                           "pending": 0, "pending_kinds": [], "elapsed": 2.5,
+                           "zero_yield": [{"key": "384g", "minutes": 4310}]},
+                          source="sched")
+        # 第三种形态：字段**取不到**（旧调用方 / 半截 rep）时必须写 `?`。
+        ranks.log_summary({"ok": 7, "failed": 0, "skipped": 0, "held": 0,
+                           "pending": 0, "pending_kinds": [], "elapsed": 2.5,
+                           "zero_yield": []}, source="sched")
     finally:
         _lg3.getLogger("novel.ranks").removeHandler(cap3)
-    vline = next((x for x in cap3.lines if x.startswith("ranks.refresh")), "")
+    vlines = [x for x in cap3.lines if x.startswith("ranks.refresh")]
+    vline = vlines[0] if vlines else ""
     print(f"     账本样例：{vline}")
     check("收尾账有一格 `零产出跳过=`", "零产出跳过=5" in vline)
     check("同一行仍保留零产出源点名（停手≠从账上消失）",
           "零产出源=384g×2830分钟" in vline)
+    # 「类目数」与「源次数」必须各写一格：前者是分类用的，后者才是"省了多少请求"
+    check("省下的**源次**单列一格（一个源供 5 个类目 = 5 次）",
+          "零产出停源=5" in vline)
+    check("类目没全停手时（held=0）源次仍要写出来，不能一片正常",
+          len(vlines) > 1 and "零产出跳过=0" in vlines[1]
+          and "零产出停源=5" in vlines[1],
+          f"{vlines[1] if len(vlines) > 1 else '缺第二行'}")
+    check("取不到源次时写 `?` 不补 0（补 0 会把「没跑」说成「没省」）",
+          len(vlines) > 2 and "零产出停源=?" in vlines[2],
+          f"{vlines[2] if len(vlines) > 2 else '缺第三行'}")
 
     # 位置闸门：`_note_yield` 必须排在 parser 调用**之后**。
     # 挪回 `_note_ok` 旁边（解析之前）就等于又在数"HTTP 是不是 200" ——

@@ -830,6 +830,17 @@ def _probe_hold(key: str) -> Optional[int]:
 
     ⚠ 判据依赖 `rec["at"]`（上一次**真的抓了**的时刻）。跳过的轮次不更新它，
       所以时间一到自然放行 —— 不需要额外的"下一轮别忘了问"标记。
+
+    ⚠⚠ 放行必须**在同一把锁里写占位**（2026-12-05 实测）：一个源常供多个类目
+      （384g 供 5 个：allvisit/allvote/goodnum/postdate/lastupdate），而刷新是
+      **3 类并发**的 —— 第一次放行后要等它抓完、解析完 `_note_yield()` 才更新
+      `rec["at"]`，那 1~3 秒的窗口里同一批的第二、第三个类目都读到旧的 `at`，
+      于是**各放行一次**。实测（假网络 0.35s 延迟）一次探测打 **2 个请求**
+      （allvisit + allvote），而注释写的是"每 120 分钟探测一次"。
+      这是 12-01「一个源供 5 个类目、各记一笔」的同一个单位错误：**门槛改成了
+      分钟，放行却还是按类目各判一次**。
+      所以：到点就把 `at` 立刻推进（占位），后来者看到 `held_min≈0` 自然跳过。
+      抓取失败也不回退占位 —— 这个源本来就在长期零产出，一个间隔只该试一次。
     """
     now = time.time()
     with _lock:
@@ -844,6 +855,7 @@ def _probe_hold(key: str) -> Optional[int]:
             return None                 # 没记过抓取时刻 = 无法判间隔，宁可抓
         held_min = (now - last_at) / 60.0
         if held_min >= YIELD_PROBE_MIN:
+            rec["at"] = now             # 占位：这个间隔只放行**一个**类目
             return None                 # 到点了：这一轮去探一次
         return int(dead_min)
 
@@ -1477,12 +1489,16 @@ def refresh(kinds_: Optional[list[str]] = None, force: bool = True) -> dict[str,
     pending = [k for k in targets if k not in done]
     if ok:
         _save_to_disk()
+    # 这一轮真正省下的**源次**（384g 供 5 个类目全停手就是 5）。和 `held`
+    # （整类榜完全停手的**类目数**）不是一个单位 —— 见 `log_summary` 那段。
+    held_sources = sum(_PROBE_SKIPS.values())
     return {
         "ok": ok, "failed": failed, "skipped": skipped,
         # 「按探测间隔跳过」单列一格：它不是失败，也不该藏在「跳过」里
         # （那个词已经被"别人正在抓"占了）。收尾账必须写出来，否则
         # 一类榜单停止更新会看起来像"一切正常"——这正是 12-01 藏了 170 轮的病。
         "held": held,
+        "held_sources": held_sources,
         "pending": len(pending), "pending_kinds": pending,
         "targets": targets, "elapsed": round(time.time() - started, 2),
         # 「成功 7 / 失败 0」不等于"七个榜都是新鲜的"：某个源可能页面 200、
@@ -1525,10 +1541,15 @@ def log_summary(rep: dict[str, Any], source: str = "sched",
         触发=source,
         成功=_v(rep.get("ok")), 失败=_v(rep.get("failed")),
         跳过=_v(rep.get("skipped")),
-        # 「零产出停手」是本轮**我们自己决定不问**的类目数（见 `YIELD_PROBE_MIN`）。
-        # 不写这一格，384g 那种源一停手，收尾账就从"成功 7"变成"成功 2 失败 5"
-        # 或者更糟 —— 静默变成"成功"，两种都属于"沉默地收手"。
+        # 「零产出停手」是两个口径，必须分开写（2026-12-05 线上实测）：
+        #   `零产出跳过` = 整类榜**完全**被停手的类目数（用于把"失败"和"我们不问"分开）；
+        #   `零产出停源` = 这一轮真正省下的**源次**（一个源供 5 个类目就算 5 次）。
+        # 只写前者会撒谎：384g 的 5 个类目全停了、一个请求都没发，而同一轮里
+        # 落霞/笔趣阁照样出条 → 这类榜不算"全停手" → 账上写 `零产出跳过=0`，
+        # 读起来是"一切正常、什么都没省"。同一个"源"与"类目"的单位混淆，
+        # 也是今天修的那个放行 bug（见 `_probe_hold`）的第二次现身。
         零产出跳过=_v(rep.get("held")),
+        零产出停源=_v(rep.get("held_sources")),
         没跑完=_v(rep.get("pending")),
         # 「没跑完」和「谁没跑完」必须同一行：只报个数的话，
         # 运维还得去翻另一行才知道少了哪一类。
