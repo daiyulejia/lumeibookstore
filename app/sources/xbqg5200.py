@@ -320,6 +320,7 @@ def _looks_blocked(html: str) -> bool:
         return False
     from ..utils import mark_blocked
 
-    mark_blocked(SITE, 120.0)
+    mark_blocked(SITE, 120.0,
+                 why=f"回空壳页面（{len(html)} 字节，判限流）")
     logger.info("xbqg5200 返回空壳页面（%d 字节），判定为限流并进入冷却", len(html))
     return True

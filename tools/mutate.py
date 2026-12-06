@@ -141,6 +141,10 @@ LEDGER_TEST = ROOT / "tools" / "test_search_ledger.py"
 DISCOVER_ASYNC_TEST = ROOT / "tools" / "test_discover_async.py"
 # 搜索总预算 + 搜索账目（tools/test_engine_budget.py）
 BUDGET_TEST = ROOT / "tools" / "test_engine_budget.py"
+# 抓取层「一次失败只许发一枪」（tools/test_fetch_cooldown.py）—— 2026-12-06。
+# ⚠ 失败方式全是"慢"和"读不了"：连接失败后还重试、冷却只在入口查一次。
+#   不报错、不崩，一天里只表现为某本书 `可读=0` 且耗时 27 秒。
+FETCH_TEST = ROOT / "tools" / "test_fetch_cooldown.py"
 REL_TEST = ROOT / "tools" / "test_relevance.py"
 RELEVANCE = ROOT / "app" / "relevance.py"
 # HTTP 客户端复用（tools/test_http_client.py）
@@ -1154,7 +1158,8 @@ MUTATIONS: list[Mutation] = [
     #   `should_stop()` 检查在"取到一个已完成的候选之后"，卡住的详情页把它废掉了。
     Mutation("重复探", "已探过的候选照样再探一遍（同一本书打开两次详情页）",
              ENGINE,
-             "            if r.available is not None:\n"
+             # 2026-12-06 重锚：去重条件加了「试过」那一半（超预算被扔下的候选）。
+             "            if r.available is not None or r.probe_tried:\n"
              "                skipped_probed += 1\n"
              "                continue",
              "            if False:\n"
@@ -2146,9 +2151,12 @@ MUTATIONS: list[Mutation] = [
              REGSRC_TEST),
     Mutation("限速页", "判出限速却不收手（照旧往下记账，等于没判）",
              REGSRC,
-             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))\n"
+             # 2026-12-06 重锚：`mark_blocked` 多了一个 `why`（冷却日志要说清原因）。
+             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
+             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")\n'
              "            return []",
-             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))",
+             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
+             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")',
              REGSRC_TEST),
     # 2026-11-29 线上主线：`www.axxsw.net` 回的是 59 字节的
     #   <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
@@ -2168,7 +2176,9 @@ MUTATIONS: list[Mutation] = [
              REGSRC_TEST),
     Mutation("限速页", "站方说了「隔 30 秒」，我们照旧立刻再撞",
              REGSRC,
-             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))\n",
+             # 2026-12-06 重锚（`why=` 参数让这条调用变成两行）。
+             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
+             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")\n',
              "",
              REGSRC_TEST),
     Mutation("限速页", "扇出排序不扣被限速的轮次（它凭历史 ok 永远排最前、永远白打）",
@@ -3005,6 +3015,70 @@ MUTATIONS: list[Mutation] = [
              "        late_evidence = (False and bool(results) and bool(sample) and not already_web\n"
              "                         and not any(r.readable for r in results)",
              FALLBACK_TEST),
+
+    # ---------------- 「试过」不等于「验完」（tools/test_engine_budget.py ⑨b/⑨c）----
+    # 2026-12-06《人类简史》：`探测=2轮/探2个/跳过已验0 耗时ms=27591`。
+    # 第一轮超预算，候选停在 available=None，第二处 probe_all 判它"没验过"
+    # → 同站再撞 12 秒。要"别重探"必须记「试过」，不能拿「验完」冒充。
+    Mutation("探测去重", "去重只看「验完没」（超预算的候选被第二轮重探）",
+             ENGINE,
+             "            if r.available is not None or r.probe_tried:",
+             "            if r.available is not None:",
+             BUDGET_TEST),
+    Mutation("探测去重", "动手时不记「试过」（去重条件拿到的是永假值）",
+             ENGINE,
+             "        r.probe_tried = True",
+             "        r.probe_tried = False",
+             BUDGET_TEST),
+    Mutation("探测去重", "卡在自家冷却上不单记（和「页面打不开」混成一笔）",
+             ENGINE,
+             # ⚠ 不能只写 `            if is_local_cooldown(e):` ——
+             #   12 个空格是上面那个 16 空格缩进处的**子串**，会命中 2 处、
+             #   改掉引擎扇出那段（而这里原样未动）→ 突变"存活"，看着像没牙。
+             #   带上注释与函数体，靶点才唯一。
+             "            # 混为一谈：前者过 90 秒就能读，后者才是真的没有。账本单开一格点名。\n"
+             "            if is_local_cooldown(e):\n"
+             "                r.probe_cooled = True",
+             "            # 混为一谈：前者过 90 秒就能读，后者才是真的没有。账本单开一格点名。\n"
+             "            if False:\n"
+             "                r.probe_cooled = True",
+             BUDGET_TEST),
+    Mutation("探测去重", "探测账本不写「冷却」（可读=0 又没有解释）",
+             ENGINE,
+             '    tail = f"/冷却{cooled}"',
+             '    tail = ""',
+             BUDGET_TEST),
+
+    # ---------------- 一次失败只许发一枪（tools/test_fetch_cooldown.py）------------
+    # 2026-12-06。连接级失败刚把域名锁 90 秒，转头睡 0.5 秒又敲一次门：
+    # 第二枪必然落空，却要再等满一个超时（12s）→ 一次探测 25s > 12s 预算。
+    Mutation("抓取重试", "锁了域名之后还再敲一次门（第二枪必然落空）",
+             UTILS,
+             '            mark_blocked(url, _BLOCK_SECONDS, why=f"连不上：{type(e).__name__}")\n'
+             "            break",
+             '            mark_blocked(url, _BLOCK_SECONDS, why=f"连不上：{type(e).__name__}")\n'
+             "            if attempt >= min(retries, 1):\n"
+             "                break\n"
+             "            time.sleep(0.5)",
+             FETCH_TEST),
+    Mutation("抓取重试", "冷却只在进函数时查一次（重试那一枪不查）",
+             UTILS,
+             "        left = cooldown_left(url)",
+             "        left = 0.0",
+             FETCH_TEST),
+    Mutation("抓取重试", "冷却日志不写原因（复盘只知道「进了冷却」，不知道为什么）",
+             UTILS,
+             '    logger.info("域名 %s 进入冷却 %.0fs%s", host, seconds,\n'
+             '                f"（{why}）" if why else "")',
+             '    logger.info("域名 %s 进入冷却 %.0fs%s", host, seconds, "")',
+             FETCH_TEST),
+    # 闸门装在**所有入口**上：只盯 fetch_text 那一处，另外两个调用点
+    # （自有来源限速页 / xbqg5200 空壳页）照样能静默进冷却。
+    Mutation("抓取重试", "自有来源那条入口不写冷却原因（闸门只装在一个入口=没装）",
+             REGISTRY_SOURCE,
+             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")',
+             '                         )',
+             FETCH_TEST),
 ]
 
 

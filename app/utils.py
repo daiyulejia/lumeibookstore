@@ -114,14 +114,21 @@ def host_of(url: str) -> str:
         return ""
 
 
-def mark_blocked(url: str, seconds: float = 90.0) -> None:
-    """把这个域名拉黑一段时间。"""
+def mark_blocked(url: str, seconds: float = 90.0, why: str = "") -> None:
+    """把这个域名拉黑一段时间。
+
+    `why` 是"为什么进冷却"（2026-12-06）。原来只打一行「域名 X 进入冷却 90s」，
+    复盘时看不出是我们探超时、还是站真的回了 403 —— 今天为《人类简史》
+    的一笔冷却翻了半小时日志，最后只能靠"时间差 13 秒"猜是连接超时。
+    判据要能自己解释自己，代价只有半个字段。
+    """
     host = host_of(url)
     if not host:
         return
     with _cooldown_lock:
         _cooldown[host] = max(_cooldown.get(host, 0.0), time.time() + seconds)
-    logger.info("域名 %s 进入冷却 %.0fs", host, seconds)
+    logger.info("域名 %s 进入冷却 %.0fs%s", host, seconds,
+                f"（{why}）" if why else "")
 
 
 def cooldown_left(url: str) -> float:
@@ -344,18 +351,25 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
         retries = current_retries()
     timeout = current_timeout()
 
-    left = cooldown_left(url)
-    if left > 0:
-        # ⚠ 必须是 `LocalCooldown` 而不是裸 RuntimeError：这是**本地保护**
-        #   （我们主动不再撞），不是"站挂了"。引擎按类型分开处置
-        #   （跳过 / 不喂熔断器），见 `errors.LocalCooldown` 那段注释。
-        raise LocalCooldown(left, host_of(url))
-
     last_err: Optional[Exception] = None
     # 本请求是否已经因为证书问题降级过一次（见 _cert_error / _TLS_STRICT）
     relaxed = False
     attempt = 0
     while attempt <= retries:
+        # ⚠ 冷却检查必须在**每一次尝试**之前，不能只在进函数时查一次。
+        #   踩过（2026-12-06《人类简史》）：探测第一次连接超时 →
+        #   异常分支里刚 `mark_blocked` 把这个域名锁 90 秒 → 循环不查冷却、
+        #   紧接着又发一次请求 → 再等 12 秒超时。一次探测变成 25 秒，
+        #   而探测预算是 12 秒 —— 它必然被判"超预算、未验证"。
+        #   更糟的是这第二枪必然落空（域名已锁），纯浪费，还多记一笔冷却。
+        #   同一个坑的老形态见 `Flight.acquire/subscribe` 之间那道缝（11-04）：
+        #   **先查状态、后动手，中间隔一次 await 就是一道缝**。
+        left = cooldown_left(url)
+        if left > 0:
+            # 必须是 `LocalCooldown` 而不是裸 RuntimeError：这是**本地保护**
+            # （我们主动不再撞），不是"站挂了"。引擎按类型分开处置
+            # （跳过 / 不喂熔断器），见 `errors.LocalCooldown` 那段注释。
+            raise LocalCooldown(left, host_of(url))
         try:
             _throttle(url)
             kwargs: dict = {"timeout": timeout} if timeout is not None else {}
@@ -376,12 +390,18 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
         except _FatalHTTP:
             raise
         except _CONNECT_DEAD as e:
-            # 连 TCP 都建不起来 → 大概率被封 IP，记一笔冷却，别继续撞
+            # 连 TCP 都建不起来 → 大概率被封 IP，记一笔冷却，**立刻停手**。
+            #
+            # 这里原来还 `sleep(0.5)` 再试一次，等于"刚宣布锁 90 秒、转身又敲一次门"：
+            # 第二枪要么撞在冷却上、要么再等满一个超时（12 秒）。
+            # 实测（2026-12-06《人类简史》）：一次探测烧掉 25 秒，
+            # 而探测预算只有 12 秒 → 必然超预算 → 候选停在"未验证"
+            # → 第二处 probe_all 又探一遍。两轮 27.6 秒，一本能读的书都没端上去。
+            # 重试只对"可能自己会好"的错误有意义（429/5xx/超时抖动），
+            # 连接级失败不是 —— 它有 90 秒冷却兜着。
             last_err = e
-            mark_blocked(url, _BLOCK_SECONDS)
-            if attempt >= min(retries, 1):
-                break
-            time.sleep(0.5 + random.uniform(0, 0.3))
+            mark_blocked(url, _BLOCK_SECONDS, why=f"连不上：{type(e).__name__}")
+            break
         except _CONN_ERRORS as e:
             last_err = e
             if attempt >= min(retries, 1):

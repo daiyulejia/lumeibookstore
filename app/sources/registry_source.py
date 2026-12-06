@@ -399,7 +399,8 @@ class RegistrySource(Source):
             # 走 `LocalCooldown` → 账本记 `自限=`（11-16 已分好类，不会被
             # 当成"源挂了"）。认不出秒数时给 30 秒 —— 那是这类弹窗最常见
             # 的档位，宁可少问一次，也别按秒级去撞。
-            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0))
+            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),
+                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")
             return []
 
         # ---- 「抽到一屏链接、却一条都不含关键词」是哪种 0 条？（2026-11-18）----

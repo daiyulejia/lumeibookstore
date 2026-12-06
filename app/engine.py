@@ -309,12 +309,27 @@ def probe_ledger(tally: Optional[dict]) -> dict:
     跳过已验 > 0 则说明去重生效了（否则永远为 0，等于没修）。
 
     格式：`2轮/探1个/跳过已验0`；没跑过探测打 `-`（不补 0，0 会被读成"探了 0 个"）
+
+    2026-12-06 加第四格 `冷却=`：**探测失败的候选里，有几个是卡在我们自己的
+    冷却上**（`utils.mark_blocked`，一个请求都没发）。现场《人类简史》：
+    `候选=1 可读=0 耗时ms=2452`，卡片备注「该站点刚被限流，冷却中（还剩 61s）」——
+    而那个站在 90 秒前还好好的，是我们自己探测超时给它上的锁。
+    不单开一格的话，「这本书读不了」和「我们自己锁了 90 秒」在日志里一样。
     """
     if not tally:
         return {"探测": "-"}
+    cooled = int(tally.get("cooled", 0) or 0)
+    hosts = [h for h in (tally.get("cooled_hosts") or []) if h]
+    # ⚠ 别写成 `/冷却={n}`：值里出现 `=` 会让 log_event 把整格加引号
+    #   （`探测="1轮/探2个/跳过已验0/冷却=0"`），grep 起来别扭、也和
+    #   隔壁 `跳过已验0` 的写法不一致。跟它对齐成「冷却0 / 冷却1(域名)」。
+    tail = f"/冷却{cooled}"
+    if hosts:
+        tail += f"({','.join(dict.fromkeys(hosts))})"
     return {"探测": (f"{tally.get('rounds', 0)}轮"
                      f"/探{tally.get('probed', 0)}个"
-                     f"/跳过已验{tally.get('skipped', 0)}")}
+                     f"/跳过已验{tally.get('skipped', 0)}"
+                     + tail)}
 
 
 def web_skip_label(*, need_web: bool, web_gave: int,
@@ -1814,15 +1829,14 @@ class Engine:
         for r in results:
             if len(head) >= top:
                 break
-            # ⚠ `available` 有值（True/False）= 这个候选**已经被探过**，别再探第二遍。
-            #   踩过（2026-11-02 线上 01:24:22）：`search()` 里有两处 probe_all ——
-            #   一是扇出之后的通用探测，二是「并行联网兜底已跑过」那段。
-            #   后者拿到的 results 是 rank 之后的全量，前面刚探过的候选还在里面，
-            #   于是一本书被打开两次详情页，同一条候选白等 12 秒。
-            #   实测：`候选=1` 的一轮出现两次「探测超预算」，耗时 28.0 秒，
-            #   而 `over_budget=False`（走了联网，额度 32 秒）—— 没有任何判据报警。
-            #   去重放在这里而不是调用处：将来再加第三条探测路径也不会重犯。
-            if r.available is not None:
+            # ⚠ 去重看的是「试过没有」，**不是「验完没有」**。
+            #   `available` 有值只说明验完了；**超预算被扔下的候选仍是 None**，
+            #   第二处 probe_all 会把它当新的，同一个站再撞 12 秒 ——
+            #   2026-12-06《人类简史》现场：`探测=2轮/探2个/跳过已验0
+            #   耗时ms=27591`，两轮各 12 秒、第二轮必然同样超时（还多留下一笔
+            #   域名冷却，让紧接着搜这本书的人拿到"可读=0"）。
+            #   2026-11-02 那次（探完再探）同样由这里挡。
+            if r.available is not None or r.probe_tried:
                 skipped_probed += 1
                 continue
             src = self._find_source(r.source)
@@ -1911,6 +1925,14 @@ class Engine:
         finally:
             # 超时的线程不再等待，让它们在后台自然结束
             pool.shutdown(wait=False, cancel_futures=True)
+            # 「这轮有几个候选是卡在我们自己的冷却上、一个请求都没发」。
+            # 不记的话，`候选=1 可读=0` 和"这站页面打不开"长得一模一样，
+            # 而处置相反：前者 90 秒后就能读，不用去修任何东西。
+            if tally is not None:
+                for r in head:
+                    if r.probe_cooled:
+                        tally["cooled"] = int(tally.get("cooled", 0)) + 1
+                        tally.setdefault("cooled_hosts", []).append(host_of(r.url))
 
         # 排序：可读优先 → 章节多的优先 → 相关性高的优先
         return sorted(results, key=lambda r: (
@@ -1920,6 +1942,10 @@ class Engine:
         ))
 
     def _probe_one(self, r: BookResult) -> BookResult:
+        # 先记"试过"，再动手。看的是"尝试"而不是"验完"：
+        # 超预算被扔下的候选 `available` 仍是 None，靠它去重等于没去重
+        # （2026-12-06《人类简史》：同一个候选被第二处 probe_all 又探 12 秒）。
+        r.probe_tried = True
         src = self._find_source(r.source)
         if src is None:
             r.available = False
@@ -1932,6 +1958,10 @@ class Engine:
         except Exception as e:  # noqa: BLE001
             r.available = False
             r.note = note_for_exception(e)
+            # 卡在**我们自己**的冷却上（一个请求都没发）—— 不能和"这站页面打不开"
+            # 混为一谈：前者过 90 秒就能读，后者才是真的没有。账本单开一格点名。
+            if is_local_cooldown(e):
+                r.probe_cooled = True
             return r
         r.available = bool(info.get("ok"))
         r.chapter_count = int(info.get("chapters") or 0)

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import app.engine as E  # noqa: E402
+from app.errors import LocalCooldown  # noqa: E402
 from app.models import BookResult  # noqa: E402
 from app.sources.base import Source  # noqa: E402
 
@@ -672,6 +674,111 @@ def main() -> int:
           and tal.get("skipped") == 2,
           f"tally={tal}")
 
+    # ---- ⑨b：**超预算被扔下**的候选也不许被第二处 probe_all 重探 ----
+    # 2026-12-06《人类简史》线上现场：
+    #     search.done 书名=人类简史 候选=1 可读=0 耗时ms=27591 \
+    #                  探测=2轮/探2个/跳过已验0
+    # 第一轮 12 秒超预算，候选停在「未验证」（available 仍是 None）→
+    # 第二处 probe_all 用 `available is not None` 判重，看它"没验过" → 再探 12 秒。
+    # 关键在于：**「试过」和「验完」是两件事**，拿后者冒充前者，去重等于没装。
+    started = threading.Event()
+
+    class _HangProbe(Source):
+        name = "probe_hang"
+        display = "探测卡住的源"
+        priority = 1
+        enabled = True
+        calls = 0
+
+        def search(self, keyword):
+            return [BookResult(title=keyword, url=f"http://ph/{i}",
+                               source=self.name, source_display=self.display)
+                    for i in range(2)]
+
+        def probe(self, r):
+            type(self).calls += 1
+            started.set()
+            time.sleep(1.0)          # 一定超过下面给的 0.2s 预算
+            return {"ok": True, "chapters": 3, "ms": 1}
+
+        def get_chapters(self, url): return []
+        def fetch(self, *a, **k): raise AssertionError("不该走到这")
+
+    _HangProbe.calls = 0
+    started.clear()
+    engH = E.Engine(sources=[_HangProbe])
+    candsH = _HangProbe().search("探卡住")
+    talH: dict = {}
+    engH.probe_all(candsH, top=2, budget=0.2, tally=talH)
+    started.wait(1.0)
+    check("⑨b-1 第一轮超预算后候选保持「未验证」（本组的前提，先证明它真没验完）",
+          all(r.available is None for r in candsH),
+          f"available={[r.available for r in candsH]}")
+    check("⑨b-2 试过的候选被记为「试过」（available 答不了这个问题）",
+          all(r.probe_tried for r in candsH),
+          f"probe_tried={[r.probe_tried for r in candsH]}")
+    before = _HangProbe.calls
+    engH.probe_all(candsH, top=2, budget=0.2, tally=talH)
+    check("⑨b-3 ★ 第二轮不许重探「试过但没验完」的候选（线上那 12 秒死在这）",
+          _HangProbe.calls == before,
+          f"第二轮又多探了 {_HangProbe.calls - before} 次")
+    check("⑨b-4 账本把这批算进「跳过已验」（否则「跳过=0」看着像去重没生效）",
+          talH.get("skipped") == 2, f"tally={talH}")
+
+    # --------------------------------------------------------------
+    print("\n—— ⑨c 探测失败要分清「站不行」和「我们自己锁了 90 秒」 ——")
+    # 现场（2026-12-06 本机复现《人类简史》）：唯一候选的备注是
+    # 「该站点刚被限流，冷却中（还剩 61s）」—— 而那个站 1 分钟前还是好的，
+    # 是我们自己探测超时给它上的锁。`可读=0` 与"页面打不开"在账本上一模一样，
+    # 处置却相反：前者等 90 秒再搜就有，后者要换源/修解析。
+    class _CooledProbe(Source):
+        name = "cooled_src"
+        display = "被本地冷却的源"
+        priority = 1
+        enabled = True
+
+        def search(self, keyword):
+            return [BookResult(title=keyword, url="http://cooled.example/1",
+                               source=self.name, source_display=self.display)]
+
+        def probe(self, r):
+            raise LocalCooldown(61.0, "cooled.example")
+
+        def get_chapters(self, url): return []
+        def fetch(self, *a, **k): raise AssertionError("不该走到这")
+
+    class _BadPageProbe(_CooledProbe):
+        name = "badpage_src"
+        display = "页面真坏的源"
+
+        def probe(self, r):
+            raise RuntimeError("这个地址不是目录页（没解析到章节列表）")
+
+    talC: dict = {}
+    engC = E.Engine(sources=[_CooledProbe])
+    outC = engC.probe_all(_CooledProbe().search("冷却书"), tally=talC)
+    check("⑨c-1 冷却导致的失败仍标「不可用」（本轮确实读不到，不谎报可用）",
+          outC and outC[0].available is False)
+    check("⑨c-2 但它被单独标记为「卡在我们的冷却上」",
+          outC and outC[0].probe_cooled is True,
+          f"note={outC[0].note if outC else '-'}")
+    check("⑨c-3 账本点名冷却次数与域名",
+          talC.get("cooled") == 1
+          and "cooled.example" in ",".join(talC.get("cooled_hosts") or []),
+          f"tally={talC}")
+    check("⑨c-4 search.done 的 探测= 里写得出「冷却1(域名)」",
+          "冷却1" in E.probe_ledger(talC)["探测"]
+          and "cooled.example" in E.probe_ledger(talC)["探测"],
+          E.probe_ledger(talC)["探测"])
+
+    talD: dict = {}
+    engD = E.Engine(sources=[_BadPageProbe])
+    outD = engD.probe_all(_BadPageProbe().search("坏页书"), tally=talD)
+    check("⑨c-5 ★ 反向：页面真的坏了**不许**记成冷却（否则这条判据在撒谎）",
+          outD and outD[0].probe_cooled is False
+          and int(talD.get("cooled", 0)) == 0,
+          f"tally={talD}")
+
     # --------------------------------------------------------------
     print("\n—— ⑩ 客户端断开要立刻停探测（不许等满一个候选的详情页） ——")
     # 动机（线上 2026-11-02 01:23:54，搜《情欲超市全集》）：
@@ -688,8 +795,6 @@ def main() -> int:
     # 判据刻意避开耗时阈值（会随机器负载漂），只看**机制**：
     #   · 断开发生在进入探测之前 → 一个候选都不该被提交（次数为 0，确定性）
     #   · 断开发生在探测途中     → 必须显著早于 budget 返回（2s 预算，<1s 返回）
-    import threading
-
     gate = threading.Event()
 
     class _BlockProbe(Source):
