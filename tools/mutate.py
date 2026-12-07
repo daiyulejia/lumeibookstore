@@ -3079,6 +3079,38 @@ MUTATIONS: list[Mutation] = [
              '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")',
              '                         )',
              FETCH_TEST),
+
+    # ---------- 站内搜索/聚合页不是书页（tools/test_websearch.py G 组）---------
+    # 现场（2026-12-07 本地真机《遥远的救世主》）：唯一的「像这本书」的候选是
+    # fanqienovel.com/keyword/<id>（番茄关键词聚合页）。标题带全书名、域名是
+    # 小说站 → score=84 > CONFIDENT=60 → rank() 认定"已找到高分结果"只留它
+    # → 交付一张 0 章、点不开的卡，账上写 `候选=1 可读=0`。
+    # 判据只看 URL 结构（路径段 + 查询串），不看页面文案。
+    Mutation("搜索页", "过滤关掉（关键词聚合页重新占走冷门书的唯一名额）",
+             WEBSEARCH,
+             "    if _is_search_page(url):",
+             "    if False:",
+             WEBSEARCH_TEST),
+    Mutation("搜索页", "只看路径段、不看查询串（?q= / ?wd= / ?searchkey= 全放行）",
+             WEBSEARCH,
+             "    for part in (p.query or \"\").split(\"&\"):\n"
+             "        key = part.split(\"=\", 1)[0].strip().lower()\n"
+             "        if key in _SEARCH_PARAM:\n"
+             "            return True\n",
+             "",
+             WEBSEARCH_TEST),
+    Mutation("搜索页", "剔了但不记账（剔除变成静默，复盘只看到候选莫名少一条）",
+             WEBSEARCH,
+             "        _SEARCH_PAGE_DROPS.append(host)",
+             "        pass",
+             WEBSEARCH_TEST),
+    Mutation("搜索页", "联网候选账不带书名（14 本书的探针归不了属）",
+             WEBSEARCH,
+             'logger.info("联网候选: 书名=%s 去重前=%d 取=%d 各引擎=%s 搜索页=%d",\n'
+             '                keyword, len(found), first_n,',
+             'logger.info("联网候选: 去重前=%d 取=%d 各引擎=%s 搜索页=%d",\n'
+             '                len(found), first_n,',
+             WEBSEARCH_TEST),
 ]
 
 

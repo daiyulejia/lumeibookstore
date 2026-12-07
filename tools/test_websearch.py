@@ -786,6 +786,84 @@ finally:
     _reset_cooldowns()
 
 print("=" * 62)
+print("G. 站内搜索/聚合页不是书页：不许占候选名额，剔除要能归因")
+print("=" * 62)
+# 现场（2026-12-07 本地真机《遥远的救世主》）：本地源全在冷却，联网只回 3 条，
+# 唯一「像这本书」的是 fanqienovel.com/keyword/7340416196564551731（番茄关键词页）：
+# 标题带全书名、域名是小说站 → score=84 > CONFIDENT=60 → rank() 认定
+# 「已找到高分结果、不必凑数」→ 交付一张 0 章、点不开的卡（候选=1 可读=0）。
+#
+# 判据三问：
+#   ① 只因环境变？—— 假引擎 + 字符串比较，不碰网络、不算耗时。
+#   ② 拆掉功能还绿吗？—— 见 tools/mutate.py 的「搜索页」组。
+#   ③ 只验正向没验反向？—— 下面 4 条真书页形状必须**原样保留**。
+_SEARCH_SHAPED = [
+    ("https://fanqienovel.com/keyword/7340416196564551731", "番茄关键词聚合页"),
+    ("https://www.book.test/search/?searchkey=遥远的救世主", "站内搜索页"),
+    ("https://www.book.test/search?q=遥远的救世主", "带 q= 的搜索页"),
+    ("https://m.book.test/s?wd=遥远的救世主", "带 wd= 的搜索页"),
+    ("https://www.book.test/so.html?keyword=x", "so.html 搜索端点"),
+]
+_BOOK_SHAPED = [
+    ("https://www.nana00.com/xs41766/", "常规书页"),
+    ("https://www.xkushu.org/35zwhtml/54/54300/", "多段书页"),
+    ("https://www.29zw.com/info_68516/", "info_ 书页"),
+    ("https://m.31xs.com/12/12741/?page=2", "书页 + 分页参数"),
+]
+for _u, _why in _SEARCH_SHAPED:
+    ok(f"剔掉：{_why}", W._is_search_page(_u), _u)
+for _u, _why in _BOOK_SHAPED:
+    ok(f"保留：{_why}", not W._is_search_page(_u), _u)
+
+# 走真正的 `_add()`：被剔的那条既不能进候选，也必须留下可归因的名字
+_drops_before = len(W._SEARCH_PAGE_DROPS)
+_probe_out: list[dict] = []
+W._add(_probe_out, "https://fanqienovel.com/keyword/7340416196564551731",
+       "遥远的救世主原著免费 相关帖子", "bing")
+W._add(_probe_out, "https://www.nana00.com/xs41766/", "遥远的救世主", "bing")
+ok("_add() 不把关键词页当候选", len(_probe_out) == 1, str([x["url"] for x in _probe_out]))
+ok("_add() 记下了被剔的 host（否则剔除是静默的）",
+   len(W._SEARCH_PAGE_DROPS) == _drops_before + 1, str(W._SEARCH_PAGE_DROPS[-1:]))
+
+# 日志必须能归到「哪本书」+ 剔了几条（原来只有数字，14 本书的探针归不了属）
+_logs: list[str] = []
+
+
+class _Cap(logging.Handler):
+    def emit(self, record):
+        try:
+            _logs.append(record.getMessage())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_cap = _Cap()
+W.logger.addHandler(_cap)
+W.logger.setLevel(logging.INFO)
+_ob, _oba = W._bing, W._baidu
+try:
+    def _eng_kwpage(kw):
+        out: list[dict] = []
+        W._add(out, "https://fanqienovel.com/keyword/7340416196564551731",
+               "遥远的救世主原著免费 相关帖子", "bing")
+        W._add(out, "https://www.nana00.com/xs41766/", "遥远的救世主", "bing")
+        return out
+
+    W._bing = _eng_kwpage
+    W._baidu = lambda kw: []
+    _cands = W.find_book_pages("遥远的救世主")
+finally:
+    W._bing = _ob
+    W._baidu = _oba
+    W.logger.removeHandler(_cap)
+
+ok("关键词页不进最终候选（唯一名额留给真书页）",
+   [c["host"] for c in _cands] == ["www.nana00.com"], str([c["host"] for c in _cands]))
+_line = next((m for m in _logs if "联网候选:" in m), "")
+ok("联网候选账带书名（归不了属的账等于没记）", "书名=遥远的救世主" in _line, _line)
+ok("联网候选账写出剔除数（搜索页=1）", "搜索页=1" in _line, _line)
+
+print("=" * 62)
 print(f"{'全部通过' if not fails else '有失败'}（{ok_n} 通过 / {bad_n} 失败）")
 if fails:
     for f in fails:

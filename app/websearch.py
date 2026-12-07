@@ -73,9 +73,52 @@ def _is_noise(host: str) -> bool:
     return any(x in h for x in _NOISE_HOSTS)
 
 
+# ---- 「这是书页，还是站点自己的搜索页」（2026-12-07）----------------------
+#
+# 现场：《遥远的救世主》本地源全在冷却时，联网只回 3 条，其中唯一「像这本书」的
+# 是 `fanqienovel.com/keyword/7340416196564551731` —— 番茄自己的**关键词聚合页**。
+# 它标题里带全了书名（「遥远的救世主原著免费 相关帖子」）、域名又是小说站，
+# `score()` 打到 84（> `CONFIDENT`=60），于是 `rank()` 认为「已经找到高分结果、
+# 不必凑数」只留下它 → 交付一张 **0 章、点不开的卡**，日志写 `候选=1 可读=0`，
+# 读起来像"找到了 1 个"。而两分钟后同一本书拿到了 nana00 的 42 章。
+#
+# 判据只看 **URL 结构**，不看页面文案（10-31 的教训：依赖文案等于只服务一种页面）：
+#   · 路径里有 search / keyword / so 这类**搜索端点段**；
+#   · 查询串里带 q / wd / keyword / searchkey / kw / key / word 这类关键词参数。
+# 真书页是 `/book/123/`、`/xs41766/`、`/info_68516/`、`/12/12741/` 这种：
+# 既没有搜索端点段，也不会把书名塞进查询串（分页是 `?page=2`）。
+#
+# ⚠ 这条判据**不是**为了省一次核实请求（虽然后台确实省了）：
+#   它要拦的是「聚合页抢走唯一名额」——候选只有 1~3 条的冷门书才会被它救到，
+#   而冷门书恰恰是每天「搜不到」名单的全部来源。
+_SEARCH_SEG = {"search", "keyword", "keywords", "so", "soso", "searchresult"}
+_SEARCH_PARAM = {"q", "wd", "word", "keyword", "keywords", "kw", "key",
+                 "searchkey", "searchword", "query", "s"}
+
+# 本轮被剔掉的搜索页 host（只用于日志点名，跨轮清空）
+_SEARCH_PAGE_DROPS: list[str] = []
+
+
+def _is_search_page(url: str) -> bool:
+    """这条 URL 是站内搜索/聚合页吗？（是 → 永远不可能开出目录）"""
+    p = urlparse(url)
+    for seg in p.path.split("/"):
+        if seg and seg.lower() in _SEARCH_SEG:
+            return True
+    for part in (p.query or "").split("&"):
+        key = part.split("=", 1)[0].strip().lower()
+        if key in _SEARCH_PARAM:
+            return True
+    return False
+
+
 def _add(out: list[dict], url: str, title: str, engine: str) -> None:
     host = (urlparse(url).hostname or "").lower()
     if not host or _is_noise(host):
+        return
+    if _is_search_page(url):
+        # 不静默：谁被剔、剔了几条要能复盘（`联网候选` 那行会带 `搜索页=N`）
+        _SEARCH_PAGE_DROPS.append(host)
         return
     out.append({"url": url, "host": host, "title": title, "engine": engine})
 
@@ -498,6 +541,7 @@ def find_book_pages(
     if not keyword:
         return []
     global _LAST_REFUSED
+    _SEARCH_PAGE_DROPS.clear()      # 本轮剔掉的搜索/聚合页，只算这一轮的
 
     def say(title: str, detail: str = "", ok: bool = True) -> None:
         if not log:
@@ -522,9 +566,15 @@ def find_book_pages(
     # 「候选是谁给的」必须落进 app.log —— 否则复盘时分不清
     # 「百度一条都没返回」和「百度返回了但被截掉」这两种完全相反的情况。
     # （11-04 那晚就分不清：日志只有 `非目录=11`，且只点了 5 个名字。）
-    logger.info("联网候选: 去重前=%d 取=%d 各引擎=%s",
-                len(found), first_n,
-                " ".join(f"{n}={len(e)}" for n, e in zip(names, per_engine)))
+    #
+    # ⚠ 必须带书名（2026-12-07）：原来这行只有数字，一次探针跑 14 本书时
+    #   几行 `去重前=3 取=3` 根本归不到哪本书上 —— 复盘《遥远的救世主》
+    #   时我想确认"它的第二问到底触发没有"，日志答不出来，只能重跑。
+    #   **一个归不了属的账，等于没记。**
+    logger.info("联网候选: 书名=%s 去重前=%d 取=%d 各引擎=%s 搜索页=%d",
+                keyword, len(found), first_n,
+                " ".join(f"{n}={len(e)}" for n, e in zip(names, per_engine)),
+                len(_SEARCH_PAGE_DROPS))
 
     # 这一轮「谁拒绝了我们」要跨两次问法累计：第二轮被拒同样等于"少一半供给"，
     # 只看最后一次 `_ask` 会把第一轮的死掉整个抹掉。
@@ -537,8 +587,8 @@ def find_book_pages(
         refused_all |= set(last_refused())
         _pick(per_engine2, keyword=keyword, per_host=per_host, limit=limit,
               out=out, host_n=host_n, seen=seen)
-        logger.info("联网候选（第二次问法）: 第一轮=%d 加问=《%s》 新增=%d 合计=%d",
-                    first_n, query2, len(out) - first_n, len(out))
+        logger.info("联网候选（第二次问法）: 书名=%s 第一轮=%d 加问=《%s》 新增=%d 合计=%d",
+                    keyword, first_n, query2, len(out) - first_n, len(out))
 
     _LAST_REFUSED = sorted(refused_all)
     return out[:limit]
