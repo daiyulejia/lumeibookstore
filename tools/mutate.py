@@ -85,6 +85,7 @@ ENGINE = ROOT / "app" / "engine.py"
 #   名字截断不说还剩几个 —— 全都只表现为"搜不到"。
 WEBSEARCH = ROOT / "app" / "websearch.py"
 WEBSEARCH_TEST = ROOT / "tools" / "test_websearch.py"
+PARK_TEST = ROOT / "tools" / "test_search_park.py"
 # 「推荐」独立 tab 的接线 —— 2026-10-15 纳入反证。
 # ⚠ 失败方式全是静默：导航少一格（手机进不去）、#view-ranks 丢失
 #   （切过去白页）、深链不认（分享的链接落到发现页）、点书名不切页
@@ -3111,6 +3112,65 @@ MUTATIONS: list[Mutation] = [
              'logger.info("联网候选: 去重前=%d 取=%d 各引擎=%s 搜索页=%d",\n'
              '                len(found), first_n,',
              WEBSEARCH_TEST),
+
+    # ------------- 站内搜索「停用 / 复活」（tools/test_search_park.py）-------------
+    # 2026-12-08：`is_healthy` 对可搜源用的是**终身比值**，于是"成功后一直失败"
+    # 的站永远判不死 —— 当天 8 个可搜源里 3 个（384g 每轮 403、xkushu 连不上、
+    # aykanshu 8 秒才回）一条候选都交不回来，却每轮先吃掉 5 秒预算，
+    # 17 次搜索里 15 次写着「没答完的是 www.384g.com…」，一次处置都没有。
+    Mutation("搜索停用", "停用判据拆掉（回到终身比值，死了的站永久占名额）",
+             REGISTRY,
+             "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
+             "            and is_healthy(site) and not search_parked(site))",
+             "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
+             "            and is_healthy(site))",
+             PARK_TEST),
+    Mutation("搜索停用", "同风暴不去重（一场风暴凑满 4 票，好站被秒停用）",
+             REGISTRY,
+             "        if at and now - at <= SEARCH_BAD_GAP:\n"
+             "            return search_bad_count(cur)",
+             "        if False:\n"
+             "            return search_bad_count(cur)",
+             PARK_TEST),
+    Mutation("搜索停用", "锚点跟着最近一枪走（窗口滑动，票数永远凑不满）",
+             REGISTRY,
+             "        if at and now - at <= SEARCH_BAD_GAP:\n"
+             "            return search_bad_count(cur)\n"
+             "        n = search_bad_count(cur) + 1",
+             "        if at and now - at <= SEARCH_BAD_GAP:\n"
+             "            cur[\"search_bad_at\"] = now\n"
+             "            return search_bad_count(cur)\n"
+             "        n = search_bad_count(cur) + 1",
+             PARK_TEST),
+    Mutation("搜索停用", "搜出东西也不清账（停用变终身判决，没有出口）",
+             REGISTRY,
+             "        if (hits > 0 or raw > 0) and search_bad_count(cur):",
+             "        if False:",
+             PARK_TEST),
+    Mutation("搜索停用", "只有 hits>0 才算开口（raw>0 也被判失败，冤枉真站）",
+             REGISTRY,
+             "        if (hits > 0 or raw > 0) and search_bad_count(cur):",
+             "        if hits > 0 and search_bad_count(cur):",
+             PARK_TEST),
+    Mutation("搜索停用", "试用通道不收停用站（停了就永远回不来）",
+             REGISTRY,
+             "            if is_healthy(s) and not search_parked(s):",
+             "            if is_healthy(s):",
+             PARK_TEST),
+    Mutation("搜索停用", "超预算只写日志不记账（今天这个 bug 本身）",
+             REGSRC,
+             "                registry.note_search_bad(\n"
+             "                    h, why=f\"预算内没答完({SEARCH_BUDGET:.0f}s)\")",
+             "                pass",
+             PARK_TEST),
+    Mutation("搜索停用", "我们自己限流冷却也记成站失败（拿保护去喂死刑）",
+             REGSRC,
+             "            why = registry.site_fault_why(e)\n"
+             "            if why is None:",
+             "            why = registry.site_fault_why(e)\n"
+             "            registry.note_search_bad(host, why=\"冷却也算\")\n"
+             "            if why is None:",
+             PARK_TEST),
 ]
 
 

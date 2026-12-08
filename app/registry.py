@@ -200,6 +200,92 @@ FAIL_WHY_ALL = (FAIL_DOWN, FAIL_EMPTY, FAIL_SHAPE, FAIL_VIDEO, FAIL_GATED,
 # 其余几类都在说"这次抓法不对 / 我们给的时间不够"，站点本身可能是好的。
 FAIL_WHY_SITE_FAULT = (FAIL_DOWN,)
 
+# ---------------------------------------------------------------------------
+# 「这个站现在还能不能参加站内搜索」—— 只看最近的证据，不看终身比值
+# ---------------------------------------------------------------------------
+# 为什么必须单独一本账（2026-12-08 本机实测，这是拖了三周的老债）：
+#
+#   `is_healthy()` 对**可搜源**用的是终身比值 `fail_down > ok*2`。于是
+#   「历史上很成功、从某天起再也搜不出来」的站永远判不死 —— 成功次数越多，
+#   越有本钱一直失败。当天实测的可搜源 8 个里 **3 个**是这样的：
+#       www.384g.com     搜索页 HTTP **403**（3.62 / 1.13 / 0.51s，三次全 403）
+#                        ok=1515 fail_down=804 → 比值判据永远不成立
+#       www.xkushu.org   搜索页 **连不上**（超时 10s × 3）
+#                        ok=595  fail=233   → 同上
+#       www.aykanshu.com 能打开但 **8.0~10.3s**，远超单站上限 3.5s
+#                        → 每轮都被 5.0s 预算扔下（候选一条也留不下）
+#
+#   代价不是"多打一个请求"，是**每次搜索先等满 5 秒**：当天 17 次真实搜索里
+#   **15 次**写了「自有来源搜索超预算，没答完的是 www.384g.com…」，而这三个站
+#   一条候选都没交回来。同一个站被点名 9 次、一次处置都没有 —— 这正是
+#   12-04「判据报得出、但不处置」和 11-27「写 58 次全仓零读取」的同一个病，
+#   只是换了一本账。
+#
+# 判据口径（为什么这样选）：
+#   · **只数「站内搜索」这一件事**，不碰 `is_healthy`：384g 的书页也许还能开，
+#     把它从「健康站」降级会影响联网核实的落点（那是召回），代价不对等。
+#     这里只回答"还值不值得在每一轮搜索里排它"。
+#   · 不数 `FAIL_EMPTY`（站里没这本书，是正常业务结果）也不数我们自己的
+#     限流冷却（`site_fault_why() is None` 那条路根本不记账）。
+#   · **同一场风暴只算一次**（11-28 的教训：观测去重窗口的锚点必须是第一枪，
+#     不能是最近一枪，否则间隔短的连续失败永远凑不满票）。
+SEARCH_BAD_MAX = 4        # 攒够几次「隔得开的」失败就停用
+SEARCH_BAD_GAP = 300      # 两次观察至少隔这么久（秒），否则按同一场风暴合并
+
+
+def search_bad_count(site: dict) -> int:
+    """站内搜索「最近连续失败」攒了几次（每次至少隔 `SEARCH_BAD_GAP`）。"""
+    return int((site or {}).get("search_bad") or 0)
+
+
+def search_parked(site: dict) -> bool:
+    """这个站的站内搜索眼下是不是**停用**了（留了复活通道，不是永封）。"""
+    return search_bad_count(site) >= SEARCH_BAD_MAX
+
+
+def note_search_bad(host: str, *, why: str = "") -> int:
+    """记一次「这个站答不出站内搜索」—— 返回累计次数。
+
+    调用点只有两个，都在 `sources/registry_source.py`：
+      · 抓取直接失败（403 / 连不上 / 超时）；
+      · 到预算还没答完（被 `search()` 扔下的那几个站，日志里点名过）。
+
+    停用之后靠**试用通道**回来（`probation_sites()`）：每 6 小时单独试一次，
+    一次成功就 `search_bad=0`。所以这不是终身判决 —— 与 `is_healthy` 那条
+    「只进不出」的判据正相反，它的出口写在同一个文件里。
+    """
+    host = (host or "").strip().lower()
+    if not host:
+        return 0
+    with _lock:
+        db = _load()
+        cur = db["sites"].setdefault(host, {})
+        now = _now()
+        at = int(cur.get("search_bad_at") or 0)
+        # 窗口内重复 → 合并，但**锚点不动**（否则一场风暴永远结束不了）。
+        if at and now - at <= SEARCH_BAD_GAP:
+            return search_bad_count(cur)
+        n = search_bad_count(cur) + 1
+        cur["search_bad"] = n
+        cur["search_bad_at"] = now
+        if why:
+            cur["search_bad_why"] = why[:60]
+        cur["updated"] = now
+        global _dirty
+        _dirty = True
+        _maybe_save()
+        if n == SEARCH_BAD_MAX:
+            # 停用是一次**全局状态变更**，必须点名（11-17 的教训：跨线静默，
+            # 事后只能 diff 库文件才看得出来，而复盘要的是"谁、什么时候、为什么"）。
+            try:
+                log_event(logger, "search.park", 域=host,
+                          名=cur.get("name") or host,
+                          原因=why or "-", 次数=n,
+                          说明="站内搜索停用，改走试用通道（每 6 小时一次）")
+            except Exception:  # noqa: BLE001
+                pass
+        return n
+
 # 写盘前的「缩水护栏」：盘上至少这么多条、且新内容不到原来一半时，先留一份备份。
 SHRINK_GUARD_MIN = 5
 SHRINK_GUARD_RATIO = 0.5
@@ -892,7 +978,14 @@ def probation_sites(limit: int = PROBATION_MAX) -> dict:
         db = _load()
         cands = []
         for host, s in db["sites"].items():
-            if not has_search_tpl(s) or is_healthy(s):
+            if not has_search_tpl(s):
+                continue
+            # 两类站都从试用通道回来：
+            #   ① 不健康的（11-17：越过死亡线后不再被扇出，永远拿不到下一次成功）；
+            #   ② **健康但站内搜索被停用的**（12-08）：403/连不上/8 秒才回的站，
+            #      `is_healthy` 的终身比值判据拦不住它（成功越多越有本钱失败），
+            #      停用由 `search_bad` 这本最近的账来判，出口也必须在这里。
+            if is_healthy(s) and not search_parked(s):
                 continue
             if s.get("video_blocked") or s.get("offtopic_blocked"):
                 continue
@@ -1119,6 +1212,21 @@ def note_search_result(host: str, *, hits: int, raw: int,
         cur = db["sites"].setdefault(host, {})
         hits = max(0, int(hits or 0))
         raw = max(0, int(raw or 0))
+        # 「答出来了」= 站内搜索在这台机器上确实能用 → 停用标记清零。
+        # 这是 `search_bad` 的**唯一出口**，所以写在入口（而不是 hits>0 分支）：
+        # `raw>0` 但一条都没通过关键词过滤（站里有别的书）同样是"它开口了"，
+        # 不能因为"这次没这本书"继续数它的失败票。
+        if (hits > 0 or raw > 0) and search_bad_count(cur):
+            was_parked = search_parked(cur)
+            cur["search_bad"] = 0
+            cur["search_bad_at"] = 0
+            if was_parked:
+                try:
+                    log_event(logger, "search.unpark", 域=host,
+                              名=cur.get("name") or host,
+                              原因=f"搜出 {max(hits, raw)} 条（raw={raw}）")
+                except Exception:  # noqa: BLE001
+                    pass
         if kwblind:
             # 单独一格：这个模板「换一个肯定没人写过的词，也抽回一屏书」——
             # 那不是"站里没这本书"，是模板压根不按关键词过滤（见
@@ -1130,8 +1238,7 @@ def note_search_result(host: str, *, hits: int, raw: int,
             cur["search_hit"] = int(cur.get("search_hit") or 0) + 1
             cur["search_shape"] = 0
             cur["search_last"] = _now()
-        elif raw <= 0 and not empty_page:
-            # ⚠ 「连续 3 次」必须是**三次独立的观察**，不能是同一瞬间被数三遍。
+        elif raw <= 0 and not empty_page:            # ⚠ 「连续 3 次」必须是**三次独立的观察**，不能是同一瞬间被数三遍。
             #
             # 线上实证（2026-10-31 23:14）：用户连点搜索，8 秒里 16 个一模一样的
             # 请求同时扇出。来源站被同一关键词打了十几遍 → 回限速页/空页 →
@@ -1847,9 +1954,14 @@ def is_searchable(site: dict) -> bool:
       `search_shape >= MAX` 是**冗余**的（反证实测：把它改成恒假，全部测试
       照样绿）—— 冗余判据还会带来真危害：重学出新模板后计数若没清零，
       新模板会被立刻挡死。所以这里只留一条真实生效的判据。
+
+    2026-12-08 再加一条：**最近答不出搜索的站要停用**（`search_parked`）。
+    这与上面那句不矛盾：`search_shape` 说的是"模板认不认词"，`search_bad`
+    说的是"这个站还能不能在我们的 5 秒里开口" —— 403、连不上、8 秒才回，
+    三种都在允许的模板下发生，`has_search_tpl` 一条都拦不住。
     """
     return (has_search_tpl(site) and _tpl_can_search(site)
-            and is_healthy(site))
+            and is_healthy(site) and not search_parked(site))
 
 
 def _tpl_can_search(site: dict) -> bool:

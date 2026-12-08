@@ -224,6 +224,16 @@ class RegistrySource(Source):
                         "没答完的是 %s",
                         done, len(ordered), time.time() - t0, len(results),
                         ", ".join(left_hosts) or "-")
+            # ⚠ 「没答完」不能只写在日志里（2026-12-08）。这句话从 10-30 就在打，
+            #   一天 15 次，被点名的站一次处置都没有 —— 12-04「384g 被报了 2869
+            #   分钟、每 30 分钟仍白打 5 次」的同一个病，换了一本账而已。
+            #   单站上限 3.5s、总预算 5.0s，到点还没回来的站**在允许的时间里
+            #   开不了口**是事实，就该记在「最近连续失败」上（同风暴只算一次）。
+            for h in left_hosts:
+                if h == "-":
+                    continue
+                registry.note_search_bad(
+                    h, why=f"预算内没答完({SEARCH_BUDGET:.0f}s)")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -279,6 +289,14 @@ class RegistrySource(Source):
                             host)
                 return []
             registry.note_site(host, ok=False, why=why)
+            # 除了一次性的站账，还要记「站内搜索答不出来」这本**最近的**账
+            # （2026-12-08）。站账判的是终身比值，历史成功多的站永远判不死：
+            # `www.384g.com` ok=1515 / fail_down=804，搜索页却三次全 403。
+            # 这本账攒够 `SEARCH_BAD_MAX` 次（每次至少隔 5 分钟）就把它从
+            # 每轮扇出里停用，改走试用通道 —— 否则每轮搜索都要先等满 5 秒，
+            # 而它一条候选都没交回来（当天 17 次搜索里 15 次写着它的名字）。
+            registry.note_search_bad(
+                host, why=f"抓取失败({why}:{type(e).__name__})")
             # ⚠ 「抓取就打不开」和「打开发现存的不是搜索页」是同一件事的两种表现，
             #   要汇到同一条生命线上。线上实测 `m.kudushu.org` 每次都 403：
             #   它走的是异常分支（不算 search_shape），而 0 命中又让夜间复核

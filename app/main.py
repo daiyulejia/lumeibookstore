@@ -1170,6 +1170,12 @@ async def registry_view():
             {"host": h, "healthy": registry.is_healthy(s), "label": registry.site_label(h),
              "searchable": registry.is_searchable(s),
              "has_search_tpl": registry.has_search_tpl(s), **s,
+             # 「还值不值得在每一轮搜索里问它」（2026-12-08）：
+             # `search_bad` 是**最近的**失败次数，`search_parked` 是停用标记。
+             # 不放进来的话，复盘看到"可搜源 8→5"却找不到谁掉了、为什么掉 ——
+             # 与 11-17「跨线是静默的」同一个教训，只不过发生在另一本账上。
+             "search_bad": registry.search_bad_count(s),
+             "search_parked": registry.search_parked(s),
              # ⚠ 判死次数取「站上 + 台账」的较大值（2026-11-12）：站被体检删掉
              #   再被联网发现捡回来时，站上的 `tpl_dead` 从 0 重新开始，
              #   界面和复盘就会看到"这站从来没被判死过" —— 而它其实每晚都在死。
