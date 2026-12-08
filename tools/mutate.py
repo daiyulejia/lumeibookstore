@@ -876,11 +876,15 @@ MUTATIONS: list[Mutation] = [
              '    if data.get("chapter_note"):\n'
              "        pass",
              REGISTRY_TEST),
+    # ⚠ 2026-12-08 重锚：`is_searchable` 多了「最近答不出搜索就停用」这一条，
+    #   靶点必须跟着改 —— 搬走/改写实现而不同步靶点，反证会静默失效
+    #   （ship 第 1 分钟就报"脱节"，这是它存在的理由）。
     Mutation("registry", "『可搜源』的判据漏掉健康度（坏站又被算成资产）",
              REGISTRY,
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and is_healthy(site))",
-             "    return (has_search_tpl(site) and _tpl_can_search(site))",
+             "            and is_healthy(site) and not search_parked(site))",
+             "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
+             "            and not search_parked(site))",
              REGISTRY_TEST),
     Mutation("registry", "总览的『可搜源』不走统一判据（数模板不管健康，与列表对不上）",
              REGISTRY,
@@ -1751,8 +1755,9 @@ MUTATIONS: list[Mutation] = [
     Mutation("kwless", "`is_searchable` 不再校验模板能不能带关键词（库里假模板变回可搜）",
              REGISTRY,
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and is_healthy(site))",
-             "    return (has_search_tpl(site) and is_healthy(site))",
+             "            and is_healthy(site) and not search_parked(site))",
+             "    return (has_search_tpl(site) and is_healthy(site)\n"
+             "            and not search_parked(site))",
              REGISTRY_TEST),
     Mutation("kwless", "`note_search_tpl` 来者不拒（裸路径模板照样进库）",
              REGISTRY,
@@ -2888,8 +2893,10 @@ MUTATIONS: list[Mutation] = [
              SITE_FAULT_TEST),
     Mutation("站点复活", "试用不筛模板（没学过搜索的站也去试，白烧超时）",
              REGISTRY,
-             "            if not has_search_tpl(s) or is_healthy(s):",
-             "            if is_healthy(s):",
+             "            if not has_search_tpl(s):\n"
+             "                continue",
+             "            if False:\n"
+             "                continue",
              SITE_FAULT_TEST),
     Mutation("站点复活", "试用不认冷却（一轮搜索里同一个站被反复挑中）",
              REGISTRY,
