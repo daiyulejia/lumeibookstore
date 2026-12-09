@@ -152,7 +152,7 @@ class _SiteTally:
     不许记成「答了」。**
     """
 
-    __slots__ = ("asked", "probation", "parked", "answered", "yielded",
+    __slots__ = ("asked", "probation", "parked", "completed", "yielded",
                  "blocked", "throttled", "failed", "_lock")
 
     def __init__(self, asked: int = 0, probation: int = 0,
@@ -160,12 +160,26 @@ class _SiteTally:
         self.asked = max(0, int(asked))
         self.probation = max(0, int(probation))
         self.parked = max(0, int(parked))
-        self.answered = 0     # 在预算内交卷的站数（含"没这本书"）
+        self.completed = 0    # 交卷的站数（含"没这本书"，也含被我们自己挡掉的）
         self.yielded = 0      # 其中真的交回候选的站数
         self.blocked: list[str] = []     # 我们自己限流冷却挡住（一个请求都没发）
         self.throttled: list[str] = []   # 回了限速页（我们打太快）
         self.failed: list[str] = []      # 抓取就失败（403/连不上/DNS）
         self._lock = threading.Lock()
+
+    @property
+    def answered(self) -> int:
+        """真正**问到并拿到回复**的站数 —— 要扣掉被我们自己冷却挡住的。
+
+        ⚠ 这条是 2026-12-09 上线冒烟时当场发现的：第一版直接数"future 交卷了"，
+          于是线上打出一行自相矛盾的账 ——
+              `问=8 答=8 自限=2(www.axxsw.net,www.shenyeshu.org)`
+          「2 个站根本没发请求」和「8 个站都答了」同时写在同一行里。
+          自相矛盾的一行就是漏门的指纹（11-25 的教训）：它说明"答"这个字
+          数的不是"问了"，而是"函数返回了"。被冷却挡住的站也是立刻 return []，
+          于是和我们自己问完、站确实没这本书**长得一模一样**。
+        """
+        return max(0, self.completed - len(set(self.blocked)))
 
     def note(self, kind: str, host: str) -> None:
         with self._lock:
@@ -306,7 +320,7 @@ class RegistrySource(Source):
                     logger.debug("自有来源单站搜索异常: %s", e)
                     got = []
                 else:
-                    tally.answered += 1
+                    tally.completed += 1
                     if got:
                         tally.yielded += 1
                 for r in got or []:

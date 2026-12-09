@@ -210,6 +210,10 @@ def g2_buckets() -> None:
     check("抓取失败记在「挂」并点名", "挂=1(down-led.test)" in line, line)
     check("三格互不串（各 1 个）", line.count("=1(") == 3, line)
     check("问=4（三个失败也占名额）", "问=4" in line, line)
+    # ⚠ 上线冒烟时当场抓到过一行自相矛盾的账：`答=8 自限=2` ——
+    #   被我们自己挡掉的站也"返回了"，于是被数进「答」。这一条钉住它：
+    #   4 个站里 1 个被挡、1 个抓取失败 → 真问到并交卷的只有 2 个。
+    check("答只数真的问到并交卷的（挡掉的不算，答=2）", "答=2 " in line, line)
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +292,9 @@ def g5_structure() -> None:
           and src.count('tally.note("throttled"') == 1
           and src.count('tally.note("failed"') == 1)
     check("「答」只数真正交卷的（fut.result 成功）",
-          "tally.answered += 1" in src)
+          "tally.completed += 1" in src)
+    check("「答」扣掉被我们自己挡掉的站（否则一行里 `答=8 自限=2` 自相矛盾）",
+          "self.completed - len(set(self.blocked))" in src)
     check("前端进度通道没有被删掉（那条路还有用户在看）",
           "拿关键词去" in src and "self.log(" in src)
     # 判据只许一份：`search_bad >= MAX` 之类不许在别处再手写一遍

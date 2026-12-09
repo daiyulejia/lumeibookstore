@@ -3212,6 +3212,11 @@ MUTATIONS: list[Mutation] = [
              "            parked_n = len(registry.parked_sites())",
              "            parked_n = 0",
              SRCLEDGER_TEST),
+    Mutation("自有来源账", "被我们自己挡掉的站也算「答了」（一行自相矛盾：答=8 自限=2）",
+             REGSRC,
+             "        return max(0, self.completed - len(set(self.blocked)))",
+             "        return max(0, self.completed)",
+             SRCLEDGER_TEST),
 ]
 
 
