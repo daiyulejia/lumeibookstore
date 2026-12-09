@@ -86,6 +86,7 @@ ENGINE = ROOT / "app" / "engine.py"
 WEBSEARCH = ROOT / "app" / "websearch.py"
 WEBSEARCH_TEST = ROOT / "tools" / "test_websearch.py"
 PARK_TEST = ROOT / "tools" / "test_search_park.py"
+SRCLEDGER_TEST = ROOT / "tools" / "test_registry_ledger.py"
 # 「推荐」独立 tab 的接线 —— 2026-10-15 纳入反证。
 # ⚠ 失败方式全是静默：导航少一格（手机进不去）、#view-ranks 丢失
 #   （切过去白页）、深链不认（分享的链接落到发现页）、点书名不切页
@@ -3178,6 +3179,37 @@ MUTATIONS: list[Mutation] = [
              "            registry.note_search_bad(host, why=\"冷却也算\")\n"
              "            if why is None:",
              PARK_TEST),
+
+    # ---- 自有来源内部账（2026-12-09）---------------------------------------
+    # 这一组盯的是「账写进了没人读的通道」：前端进度通道长得像日志，
+    # 但 app.log 里一行都没有 —— 复盘永远看不到"这一轮问了几个站"。
+    Mutation("自有来源账", "汇总行改回 self.log（前端通道，app.log 里没有）",
+             REGSRC,
+             '        logger.info("%s", tally.line(keyword, len(results), elapsed))',
+             '        self.log("自有来源", tally.line(keyword, len(results), elapsed), True)',
+             SRCLEDGER_TEST),
+    Mutation("自有来源账", "全被自己冷却挡住也照旧 return []（记成「答了」）",
+             REGSRC,
+             "        if tally.all_blocked() and not results:",
+             "        if False:",
+             SRCLEDGER_TEST),
+    Mutation("自有来源账", "有站真问了也抛（把「没问」扩大成「问不好」）",
+             REGSRC,
+             "        return bool(self.asked) and len(set(self.blocked)) >= self.asked",
+             "        return bool(self.asked)",
+             SRCLEDGER_TEST),
+    Mutation("自有来源账", "把「我们自己的冷却」记成「抓取挂了」（拿保护去喂死刑）",
+             REGSRC,
+             '                if tally is not None:\n'
+             '                    tally.note("blocked", host)',
+             '                if tally is not None:\n'
+             '                    tally.note("failed", host)',
+             SRCLEDGER_TEST),
+    Mutation("自有来源账", "停用站数不报（库里有 8 个 ≠ 这一轮问 8 个）",
+             REGSRC,
+             "            parked_n = len(registry.parked_sites())",
+             "            parked_n = 0",
+             SRCLEDGER_TEST),
 ]
 
 

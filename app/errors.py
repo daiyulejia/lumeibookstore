@@ -44,11 +44,21 @@ class LocalCooldown(RuntimeError):
     #: 被冷却的域名（可能为空）
     host: str = ""
 
-    def __init__(self, seconds: float = 0.0, host: str = "") -> None:
+    def __init__(self, seconds: float = 0.0, host: str = "",
+                 why: str = "") -> None:
         self.seconds = float(seconds or 0.0)
         self.host = host or ""
+        self.why = why or ""
         left = int(round(self.seconds))
-        super().__init__(f"该站点刚被限流，冷却中（还剩 {left}s）")
+        msg = f"该站点刚被限流，冷却中（还剩 {left}s）"
+        # `why` 是给复盘看的**具体原因**（2026-12-09）：
+        # 同一个类型要表达"单个域名在冷却"和"整池站被我们自己挡掉"两件事，
+        # 只靠 `TAG` 那句话分不出来，而处置不一样（等一会儿 vs 去查为什么被停用）。
+        # ⚠ 前半句 `LOCAL_COOLDOWN_MARK` 必须保留：引擎有条路径拿到的是**字符串**
+        #   （源内部吞了异常），只按文本认。
+        if self.why:
+            msg = f"{msg}：{self.why}"
+        super().__init__(msg)
 
 
 #: 归因用的文本标记。

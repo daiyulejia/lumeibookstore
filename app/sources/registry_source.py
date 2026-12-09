@@ -45,6 +45,7 @@ from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 from .. import registry, sitelearn, webfetch
+from ..errors import LocalCooldown
 from ..models import Book, BookResult, Chapter
 # 「这一条结果是不是在说这本书」只有 `normalize` 认得全（繁转简/去标点/
 # 剥 SEO 尾巴）。用裸 `in` 比对会把「三體」「《三体》（全集）」判成不匹配。
@@ -123,6 +124,85 @@ def _order_sites(items) -> list:
     )
 
 
+class _SiteTally:
+    """一次「自有来源」搜索里，内部每个站各自落到了哪一格（2026-12-09）。
+
+    为什么需要（今天的证据，都是本机当场量的）
+    ------------------------------------------
+    自有来源背后是**一整池站**（今天 8 个可搜源），可上层的 `search.done`
+    只把它记成**一行**：`答=5/7`。于是两件完全不同的事在账本上同形：
+
+        · 8 个站问了 7 个，其中 5 个答了「没这本书」；
+        · 8 个站里有 4 个被**我们自己的**限流冷却挡住（一个请求都没发），
+          实际只问了 4 个。
+
+    后者是今天 60 次搜索里的常态：`被本地限流冷却挡住` 98 次、
+    `回了限速页` 96 次 —— 而**没有任何一行**说"这一轮问了几个、答了几个"。
+    原来那两行（`拿关键词去 N 个站里搜` / `自有来源命中 N 条`）走的是
+    `self.log()`：那是**前端进度通道**（NDJSON 事件），app.log 里
+    `grep 拿关键词去` 在 12-07/12-08/今天三天共 150+ 次搜索里 **0 行**。
+    复盘读的是 app.log —— 账写进了没人复盘的那条通道。
+
+    这是 12-02「定时刷新的账写在 stdout」的第二个通道形态，母题同一个：
+    **账要写进复盘真的会读的那本日志**。
+
+    所以这里不新加字段、不加接口，只把"这一轮问了谁/谁没开口"汇成
+    **一行 logger.info**（带关键词，否则 14 本书的账长得一模一样 —— 12-07
+    的教训），并把一个真实的行为改正绑在它上面：**一个站都没问成的时候，
+    不许记成「答了」。**
+    """
+
+    __slots__ = ("asked", "probation", "parked", "answered", "yielded",
+                 "blocked", "throttled", "failed", "_lock")
+
+    def __init__(self, asked: int = 0, probation: int = 0,
+                 parked: int = 0) -> None:
+        self.asked = max(0, int(asked))
+        self.probation = max(0, int(probation))
+        self.parked = max(0, int(parked))
+        self.answered = 0     # 在预算内交卷的站数（含"没这本书"）
+        self.yielded = 0      # 其中真的交回候选的站数
+        self.blocked: list[str] = []     # 我们自己限流冷却挡住（一个请求都没发）
+        self.throttled: list[str] = []   # 回了限速页（我们打太快）
+        self.failed: list[str] = []      # 抓取就失败（403/连不上/DNS）
+        self._lock = threading.Lock()
+
+    def note(self, kind: str, host: str) -> None:
+        with self._lock:
+            if kind == "blocked":
+                self.blocked.append(host)
+            elif kind == "throttled":
+                self.throttled.append(host)
+            elif kind == "failed":
+                self.failed.append(host)
+
+    @staticmethod
+    def pack(names: list[str]) -> str:
+        """`0` / `2(a.com,b.com)` —— 零不补名字，非零必须点名。"""
+        uniq = list(dict.fromkeys(n for n in names if n))
+        if not uniq:
+            return "0"
+        return f"{len(uniq)}({','.join(uniq)})"
+
+    def line(self, keyword: str, hits: int, seconds: float) -> str:
+        return (
+            f"自有来源账 关键词={keyword} 问={self.asked} "
+            f"试用={self.probation} 停用={self.parked} "
+            f"答={self.answered} 有产={self.yielded} "
+            f"自限={self.pack(self.blocked)} 限速={self.pack(self.throttled)} "
+            f"挂={self.pack(self.failed)} 命中={hits}条 "
+            f"用时={seconds:.1f}s"
+        )
+
+    def all_blocked(self) -> bool:
+        """这一轮**一个请求都没发出去**（全被我们自己的冷却挡着）。
+
+        ⚠ 只数 blocked，不数 throttled/failed：后两者是真发了请求、
+          站回了话（限速页 / 403），那是"问过、它没给"，属于「答」的范畴。
+        """
+        return bool(self.asked) and len(set(self.blocked)) >= self.asked
+
+
 class RegistrySource(Source):
     """来源库里的「可搜站」—— 参与常规扇出的自有源。"""
 
@@ -159,7 +239,23 @@ class RegistrySource(Source):
         # 计数冻结在 `down == 2*ok+1`（库里 4/4 个模板站都停在这个值上）。
         # 每次带极少量出来试，一次成功就够复活（见 `registry.probation_sites`）。
         prob = registry.probation_sites()
+        try:
+            parked_n = len(registry.parked_sites())
+        except Exception:  # noqa: BLE001
+            parked_n = 0
         if not sites and not prob:
+            # ⚠ 不许沉默地收手（12-09）：库里一个能问的站都没有，也要留一行。
+            #   否则「问=0」和「压根没跑」在 app.log 里同形（12-03 的母题）。
+            logger.info(
+                "自有来源账 关键词=%s 问=0 试用=0 停用=%d 答=0 有产=0 "
+                "自限=0 限速=0 挂=0 命中=0条 用时=0.0s 说明=库里没有可搜站",
+                keyword, parked_n)
+            if parked_n:
+                # 站是我们自己停用的（`search_bad` 攒满）→ 这不是"站里没这本书"，
+                # 是"我们选择不问"。让上层记 `自限=`，别记成「答了」。
+                raise LocalCooldown(
+                    0.0, why=f"自有来源 {parked_n} 个站全被停用"
+                             f"（search_bad 攒满），没有可扇出的站")
             return []
 
         # 按「这个站历史上成功过几次」排，老大难的站放后面 ——
@@ -186,8 +282,11 @@ class RegistrySource(Source):
                 pass
 
         t0 = time.time()
+        tally = _SiteTally(asked=len(ordered), probation=len(prob),
+                           parked=parked_n)
         pool = ThreadPoolExecutor(max_workers=min(SEARCH_WORKERS, len(ordered)))
-        futs = {pool.submit(self._search_one, host, meta, keyword): host
+        futs = {pool.submit(self._search_one, host, meta, keyword,
+                            tally=tally): host
                 for host, meta in ordered}
         done = 0        # 已经"答完"的站数（不是命中条数）——
         # ⚠ 超预算那条日志原先只写"先用已有结果"，完全看不出卡在哪：
@@ -203,8 +302,13 @@ class RegistrySource(Source):
                     got = fut.result()
                 except Exception as e:  # noqa: BLE001
                     fails += 1
+                    tally.note("failed", futs.get(fut) or "?")
                     logger.debug("自有来源单站搜索异常: %s", e)
                     got = []
+                else:
+                    tally.answered += 1
+                    if got:
+                        tally.yielded += 1
                 for r in got or []:
                     key = (normalize_title(r.title), r.url)
                     with lock:
@@ -237,6 +341,21 @@ class RegistrySource(Source):
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
+        # ⚠ 这行是**复盘唯一能读到"这一轮问了几个站"的地方**（2026-12-09）。
+        #   写 `logger.info` 而不是 `self.log`：后者是前端进度通道，
+        #   app.log 里一行都没有（三天 150+ 次搜索实测 0 行，见 `_SiteTally`）。
+        #   必须带关键词 —— 否则 14 本书的账长得一模一样，归不了属（12-07）。
+        elapsed = time.time() - t0
+        logger.info("%s", tally.line(keyword, len(results), elapsed))
+        if tally.all_blocked() and not results:
+            # 「一个请求都没发出去」不许记成「答了、没这本书」（2026-12-09）。
+            # 上层 `search.done` 的 `答=` 是"源答话了"的意思，而这里连问都没问；
+            # 报成 `自限=`（带名字）才是真话，用户/复盘才不会得出
+            # 「我们问了 8 个站都没有这本书」这种结论。
+            raise LocalCooldown(
+                0.0, why=f"自有来源 {tally.asked} 个站全被本地冷却挡住，"
+                         f"一个请求都没发（{','.join(sorted(set(tally.blocked)))}）")
+
         if results and self.log:
             try:
                 self.log("自有来源命中", f"{len(results)} 条（{time.time() - t0:.1f}s）", True)
@@ -250,8 +369,13 @@ class RegistrySource(Source):
         return results
 
     # ------------------------------------------------------------------
-    def _search_one(self, host: str, meta: dict, keyword: str) -> list[BookResult]:
-        """拿一个站搜一次，抽列表页里的书链接。"""
+    def _search_one(self, host: str, meta: dict, keyword: str,
+                    tally: Optional["_SiteTally"] = None) -> list[BookResult]:
+        """拿一个站搜一次，抽列表页里的书链接。
+
+        `tally` 是这一轮的内部账（见 `_SiteTally`），关键字参数带默认值 ——
+        它只是旁观者，**任何分支都不许因为记账而改变返回值**。
+        """
         tpl = (meta.get("search_tpl") or "").strip()
         if not tpl:
             return []
@@ -287,6 +411,8 @@ class RegistrySource(Source):
             if why is None:
                 logger.info("自有来源 %s 本轮被本地限流冷却挡住（不发请求、不记账）",
                             host)
+                if tally is not None:
+                    tally.note("blocked", host)
                 return []
             registry.note_site(host, ok=False, why=why)
             # 除了一次性的站账，还要记「站内搜索答不出来」这本**最近的**账
@@ -410,6 +536,8 @@ class RegistrySource(Source):
             logger.info("自有来源 %s 回了限速页（要求间隔 %s 秒，关键词=%s），"
                         "本次不记账", host, _wait or "?", keyword)
             registry.note_search_busy(host)
+            if tally is not None:
+                tally.note("throttled", host)
             # 站方明说了「隔 N 秒再问」，那就**真的**隔 N 秒（2026-11-29）。
             # 不做这一步的后果：用户连搜两本书，第二轮立刻再撞一次同一个
             # 限速页 —— 它本来要求的时长我们都知道，却还是白发一次请求、

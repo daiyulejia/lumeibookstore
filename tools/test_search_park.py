@@ -198,7 +198,7 @@ def _behaviour_budget_drop() -> bool:
     R.probation_sites = lambda *a, **k: {}
     src = RegistrySource()
 
-    def fake_search_one(host, meta_, kw):
+    def fake_search_one(host, meta_, kw, **k):
         if host == host_slow:
             time.sleep(6.0)   # 远超 SEARCH_BUDGET
         return []
