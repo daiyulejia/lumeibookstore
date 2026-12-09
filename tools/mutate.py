@@ -2881,6 +2881,8 @@ MUTATIONS: list[Mutation] = [
              '            if why is None:\n'
              '                logger.info("自有来源 %s 本轮被本地限流冷却挡住（不发请求、不记账）",\n'
              '                            host)\n'
+             '                if tally is not None:\n'
+             '                    tally.note("blocked", host)\n'
              '                return []',
              "            if False:\n"
              "                return []",
