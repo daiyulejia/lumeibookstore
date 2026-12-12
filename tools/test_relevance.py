@@ -20,7 +20,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.models import BookResult  # noqa: E402
-from app.relevance import rank, score, tightness  # noqa: E402
+from app.relevance import normalize, rank, score, tightness  # noqa: E402
 
 FAILS: list[str] = []
 
@@ -110,6 +110,38 @@ check("tightness", tightness("斗破苍穹（全本）", "斗破苍穹") >= 0.99
 check("tightness", tightness("[玄幻]斗破苍穹", "斗破苍穹") >= 0.99, True,
       "分类前缀剥掉后仍应算确切命中")
 
+# ---------------------------------------------------------------------------
+print("\n[1c] 三字以上：多粘一个字也是另一本书（2026-12-12 真机复盘）")
+# ---------------------------------------------------------------------------
+# 线上/本地实测（2026-12-12）：搜《白夜行》`候选=5 确切=5`，其中一本是
+# 《白夜行者》（葵花三式，tadu.com/book/825483/）—— 完全另一本书，却被判
+# tightness=1.0；搜《尘埃落定》时《见尘埃落定》（16 章）同样冒充确切命中。
+# 根因就是 `allow = max(1, len(kw)//3)` 这条**按字数**的容差：能剥的装饰
+# （分类前缀/序号/括号/SEO 尾巴）早就剥干净了，剥完还剩的字就是书名本身。
+# 两个后果与 10-26「嘿兄弟」同源：rank() 只留 tight、收手门（_tight_ok）
+# 被假正主喂饱 → 慢源的真书根本没回来就收手，日志却写着 `确切=N`。
+for kw, t in [("白夜行", "白夜行者"), ("尘埃落定", "见尘埃落定"),
+              ("城南旧事", "城南旧事集"), ("三体", "三体2"),
+              ("诡秘之主", "诡秘之主.2"), ("边城", "边城浪子")]:
+    check("tightness", tightness(t, kw) < 0.99, True,
+          f"《{kw}》 vs {t} 多粘了字，不许算确切命中")
+# 反向①：装饰仍由**剥离**负责，不许因为撤容差把同一本书判掉。
+for kw, t in [("三体", "三体全集"), ("三体", "三体（全集）"), ("盗墓笔记", "盗墓笔记全本"),
+              ("斗破苍穹", "斗破苍穹 小说"), ("受活", "受活 全文阅读"),
+              ("活着", "【6】活着")]:
+    check("tightness", tightness(t, kw) >= 0.99, True,
+          f"《{kw}》 vs {t} 只是版本/站点尾巴，剥完仍应算确切命中")
+# 反向②：**另一部作品**不许被当成版本尾巴剥掉（番外/外传/考证是另一本书）。
+for kw, t in [("斗破苍穹", "斗破苍穹外传"), ("红楼梦", "红楼梦考证"),
+              ("三体", "三体 刘慈欣")]:
+    check("tightness", tightness(t, kw) < 0.99, True,
+          f"《{kw}》 vs {t} 是另一部作品/二手资料，不许算确切命中")
+# 反向③：书名本身就是那个词时，剥尾巴**不许剥空**（否则归一化键消失，
+# 去重/打分/确切命中一起塌）。这是加剥「全集/小说」时当场抓到的一处。
+check("normalize", normalize("全集"), "全集", "《全集》剥完为空 → 必须退回原串")
+check("normalize", normalize("小说"), "小说", "《小说》剥完为空 → 必须退回原串")
+check("normalize", normalize("三体全集"), "三体", "正常书名 + 全集 → 应剥成书名本身")
+
 print("  —— rank：两字书名下，噪声不许顶替正主 ——")
 bro = [R("嘿兄弟", source="tadu", url="u1"),
        R("兄弟盟", source="tadu", url="u2"),
@@ -117,6 +149,13 @@ bro = [R("嘿兄弟", source="tadu", url="u1"),
 kept_bro = rank(bro, "兄弟")
 check("rank", [r.title for r in kept_bro], ["兄弟"],
       "只剩正主：嘿兄弟/兄弟盟 不是《兄弟》（放宽容差时这三条会一起留下）")
+
+print("  —— rank：三字书名下，多粘一个字的书不许挤掉正主 ——")
+bai = [R("白夜行者", source="tadu", url="n1"),
+       R("白夜行", source="384g", author="东野圭吾", url="n2")]
+kept_bai = rank(bai, "白夜行")
+check("rank", [r.title for r in kept_bai], ["白夜行"],
+      "《白夜行者》不是《白夜行》（旧的 1 字容差下它会被当成确切命中）")
 
 
 

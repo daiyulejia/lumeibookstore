@@ -2024,26 +2024,35 @@ MUTATIONS: list[Mutation] = [
              '        if False:\n            continue',
              REGISTRY_TEST),
 
-    # ---------------- 两字书名的确切命中不许放宽（2026-10-26 真机复盘）------
-    # ⚠ 线上实测：搜《兄弟》，「嘿兄弟」「兄弟盟」都被判 tightness=1.0
-    #   （容差写作 `max(1, len(kw)//3)`，两字书名也留了"多一个字"的余地）。
-    #   两条都不是余华那本，却因为这判据成了"确切命中" → `rank()` 只留它们
-    #   （其余候选全丢）、`engine` 的收手门也被喂饱 → 1.7s 收手，正主被弃，
-    #   而 `search.done` 上写着 `确切=2` 看着像成功。不报错，只骗人。
-    Mutation("tight", "两字书名的容差退回「至少 1 字」（嘿兄弟/兄弟盟冒充正主）",
+    # ---------------- 三字以上「多粘一个字」不许算确切命中（2026-12-12 复盘）----
+    # ⚠ 线上/本地实测：搜《白夜行》`候选=5 确切=5`，其中一本是《白夜行者》
+    #   （葵花三式，tadu.com/book/825483/）—— 另一本书，却被判 tightness=1.0；
+    #   《尘埃落定》里的《见尘埃落定》（16 章）同样冒充确切命中。
+    #   根因是 `allow = max(1, len(kw)//3)` 这条**按字数**的容差：装饰（分类前缀/
+    #   序号/括号/SEO 尾巴）早就剥干净了，剥完还剩的字就是书名本身。
+    #   后果与 10-26「嘿兄弟」同源：rank() 只留 tight、收手门（_tight_ok）
+    #   被假正主喂饱 → 慢源的真书没回来就收手，日志还写着 `确切=N`。
+    #   ⚠ 靶点重锚：原来钉的是 `allow = ...` 与 `if extra <= allow:` 两行，
+    #   2026-12-12 撤掉字数容差后那两行不存在了（脱节会被 test_ship_chain 抓到）。
+    Mutation("tight", "多粘一个字也算确切命中（白夜行者冒充《白夜行》）",
              RELEVANCE,
-             "    allow = 0 if len(kw) <= 2 else max(1, len(kw) // 3)",
-             "    allow = max(1, len(kw) // 3)",
+             "    return 0.5 if extra == 1 else 0.0",
+             "    return 1.0 if extra <= 1 else 0.0",
              REL_TEST),
-    Mutation("tight", "两字书名也要吃「至少 1 字」的容差（同一个洞换个写法）",
+    Mutation("tight", "退回按字数给容差（三字以上多 1 字全算确切命中）",
              RELEVANCE,
-             "    allow = 0 if len(kw) <= 2 else max(1, len(kw) // 3)",
-             "    allow = max(0, len(kw) // 3) or 1",
+             "    return 0.5 if extra == 1 else 0.0",
+             "    return 1.0 if extra <= max(1, len(kw) // 3) else 0.0",
              REL_TEST),
-    Mutation("tight", "确切命中不看长度、只要包含就算（连《三体诗》都成《三体》）",
+    Mutation("tight", "不剥括号尾巴（《微微一笑很倾城（顾漫 著）》被判成另一本）",
              RELEVANCE,
-             "    if extra <= allow:\n        return 1.0",
-             "    if True:\n        return 1.0",
+             "    s = _strip_tail_paren(s.strip())",
+             "    s = s.strip()",
+             REL_TEST),
+    Mutation("tight", "剥尾剥空了也不退回（《全集》《小说》的归一化键直接消失）",
+             RELEVANCE,
+             "    s = tail_cut if len(tail_cut) >= 2 else s",
+             "    s = tail_cut",
              REL_TEST),
 
     # ---------------- 假搜源：轮换列表要能在**源头**被挡住（2026-10-28 复盘）------
