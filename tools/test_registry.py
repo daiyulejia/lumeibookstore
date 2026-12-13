@@ -1207,6 +1207,163 @@ def main() -> int:
             _lgr.removeHandler(_cap2)
             _lgr.setLevel(_lvl)
 
+        # -----------------------------------------------------------------
+        print("\n—— ⑨f 来源库不许把「搜索/聚合页」当书收（死链占走唯一名额） ——")
+        # 2026-12-13 现场（本地 8123，三次连搜《遥远的救世主》）：
+        #   09:21:54 search.done 候选=1 成书=1 确切=0 可读=0 联网发现=1
+        #   09:21:58 verify.fail 源=web 书名="遥远的救世主原著免费 相关帖子"
+        #            原因="页面不存在 (404)"
+        # 这条"书"是 `fanqienovel.com/keyword/7340416196564551731`（番茄的
+        # **关键词聚合页**），早就躺在库里：`ok=9`、33 章 —— 因为
+        # `DiscoveredSource.search()` 第一步是 `discovery.from_registry()`，
+        # **库里命中就直接返回、根本不去问搜索引擎**，于是唯一的候选是它，
+        # 它 404，整轮交白卷。12-07 的同一条判据只装在 `websearch._add()` 上，
+        # 联网那条路剔干净了、库这条路原样交回来（判据装在一个入口＝没装）。
+        #
+        # 三条断言打三个面：收录侧拒、读侧挡（老数据）、连续失败能出局。
+        _lgr2 = _lg2.getLogger("novel.registry")
+        _cap3 = _Cap2()
+        _lvl2 = _lgr2.level
+        _lgr2.addHandler(_cap3)
+        _lgr2.setLevel(_lg2.INFO)
+        try:
+            kw_url = "https://fanqienovel.com/keyword/7340416196564551731"
+            R.note_book(kw_url, title="遥远的救世主原著免费 相关帖子",
+                        host="fanqienovel.com", chapters=33)
+            check("★ 收录侧：聚合页不许进库", not R.known_book(kw_url),
+                  str(R.known_book(kw_url))[:120])
+            _rej = [x for x in _cap3.lines if "book.reject" in x or kw_url in x]
+            check("★ 婉拒要留痕（点名地址，否则'候选怎么少了一条'只能靠猜）",
+                  bool([x for x in _cap3.lines if "keyword/7340416196564551731" in x]),
+                  str(_cap3.lines[-3:]))
+
+            # 读侧：老库里已经躺着的那条必须也挡（写入侧只能管新数据）
+            R._load()["books"][kw_url] = {
+                "title": "遥远的救世主原著免费 相关帖子", "host": "fanqienovel.com",
+                "chapters": 33, "ok": 9, "fail": 0,
+            }
+            _hits = R.find_books("遥远的救世主")
+            check("★ 读侧：库里的老聚合页不许被交回候选池",
+                  all("keyword/" not in (h.get("url") or "") for h in _hits),
+                  str([h.get("url") for h in _hits])[:160])
+            check("读侧跳过要说话（复盘时才知道库里有脏数据）",
+                  any("搜索/聚合页" in x for x in _cap3.lines), str(_cap3.lines[-3:]))
+
+            # 反向：真书页照常返回（别把判据做成一刀切）
+            ok_url = "https://www.51shucheng.net/xiandai/yaoyuandejiushizhu"
+            R.note_book(ok_url, title="遥远的救世主", host="www.51shucheng.net",
+                        chapters=47)
+            _hits2 = R.find_books("遥远的救世主")
+            check("真书页不受影响（仍在候选池里）",
+                  any((h.get("url") or "") == ok_url for h in _hits2),
+                  str([h.get("url") for h in _hits2])[:160])
+
+            # 连续失败要能把一条死链摘出去：历史 ok 再多也不该终身免疫。
+            dead = "https://dead.example.com/book/1"
+            for _ in range(3):
+                R.note_book(dead, title="死链书", host="dead.example.com",
+                            chapters=10)
+            check("成功过的书默认健康", R.is_book_healthy(R.known_book(dead)),
+                  str(R.known_book(dead))[:120])
+            R.note_book(dead, ok=False)
+            R.note_book(dead, ok=False)
+            check("★ 连续失败 2 次还不够（偶发 404 不许误杀）",
+                  R.is_book_healthy(R.known_book(dead)),
+                  str(R.known_book(dead))[:120])
+            R.note_book(dead, ok=False)
+            _d = R.known_book(dead)
+            check("★ 连续失败 3 次 → 摘出（旧口径要 fail>ok*2，等于 19 次）",
+                  not R.is_book_healthy(_d), str(_d)[:140])
+            R.note_book(dead, title="死链书", host="dead.example.com", chapters=10)
+            check("★ 活着一次就复活（连续失败不是终身判决）",
+                  R.is_book_healthy(R.known_book(dead)),
+                  str(R.known_book(dead))[:140])
+        finally:
+            _lgr2.removeHandler(_cap3)
+            _lgr2.setLevel(_lvl2)
+
+        # -----------------------------------------------------------------
+        print("\n—— ⑨g 探测失败要回流到书的账上（否则死链永远健康） ——")
+        # 12-13 的另一半：光在收录/读取两处挡住「搜索页」只治了这一条，
+        # 治不了"站把 /book/123 删了"这种死链 —— 它不在搜索页名单里。
+        # 而 `verify.fail` 原来**只写日志**：来源库里一条 404 的地址
+        # 永远 `ok=9 fail=0`、永远健康、每轮都被交回候选池，而它往往
+        # 是冷门书唯一的候选（`rank()` 认为"已经找到高分结果"不再凑数）。
+        # 本次实测：全库 170 本书里 fail>0 的只有 2 本（两个月），
+        # 而"距上次成功 62 天"的一批一条失败账都没有。
+        from app.models import BookResult as _BR
+        from app.sources.base import Source as _Src
+        import app.engine as _E
+
+        class _DeadProbe(_Src):
+            name = "deadprobe_src"
+            display = "死链源"
+            kind = "test"
+            priority = 1
+            enabled = True
+
+            def search(self, keyword):
+                return []
+
+            def probe(self, r):
+                raise RuntimeError("页面不存在 (404)")
+
+            def get_chapters(self, url): return []
+            def fetch(self, *a, **k): raise AssertionError("不该走到这")
+
+        class _CoolProbe(_DeadProbe):
+            name = "coolprobe_src"
+            display = "自限流源"
+
+            def probe(self, r):
+                from app.errors import LocalCooldown as _LC
+                raise _LC(90.0, "cool.example.com")
+
+        live_url = "https://live.example.com/book/777"
+        R.note_book(live_url, title="会死的书", host="live.example.com", chapters=30)
+        _before = R.known_book(live_url)
+        check("先确认这本书是健康的（不然下面恒真）",
+              R.is_book_healthy(_before), str(_before)[:100])
+
+        _eng = _E.Engine(sources=[_DeadProbe()])
+        _eng.probe_all([_BR(title="会死的书", url=live_url, source="deadprobe_src")])
+        _after = R.known_book(live_url)
+        check("★ 404 要回流：库里的书失败账 +1",
+              int(_after.get("fail", 0)) > int(_before.get("fail", 0)),
+              f"{_before.get('fail')} → {_after.get('fail')}")
+        check("★ 记的是「连续失败」而不是只加总数（否则摘不掉）",
+              int(_after.get("fail_streak", 0)) >= 1, str(_after)[:120])
+
+        # 反向①：我们自己限流的候选**不许**记书的失败 —— 一个请求都没发，
+        #        把"我们打太快"记成"这本书没了"，一天就能把好书摘光。
+        R.note_book(live_url, title="会死的书", host="live.example.com",
+                    chapters=30)      # 复活一次，清掉上面的 streak
+        _b2 = R.known_book(live_url)
+        _eng2 = _E.Engine(sources=[_CoolProbe()])
+        _eng2.probe_all([_BR(title="会死的书", url=live_url, source="coolprobe_src")])
+        _a2 = R.known_book(live_url)
+        check("★ 本地限流冷却不许记书的账（一个请求都没发）",
+              int(_a2.get("fail", 0)) == int(_b2.get("fail", 0)),
+              f"{_b2.get('fail')} → {_a2.get('fail')}")
+
+        # 反向②：库里没有的地址不许凭空造一条 fail=1 的幽灵记录
+        _ghost = "https://never-seen.example.com/book/1"
+        _eng3 = _E.Engine(sources=[_DeadProbe()])
+        _eng3.probe_all([_BR(title="幽灵", url=_ghost, source="deadprobe_src")])
+        check("没收录过的地址不建账（别让 books 被临时死链灌满）",
+              not R.known_book(_ghost), str(R.known_book(_ghost))[:100])
+
+        # 判据本身三态：真 404 才算，"超时/连接失败"不算（那可能只是慢）
+        check("判据：404/页面不存在 → 算",
+              _E.book_address_gone(_BR(title="x", url="u", source="s",
+                                       note="页面不存在 (404)")))
+        check("判据：超时不算（站可能只是这一秒慢）",
+              not _E.book_address_gone(_BR(title="x", url="u", source="s",
+                                           note="ConnectTimeout")))
+        check("判据：自限流冷却不算（我们自己的保护）",
+              not _E.book_address_gone(_BR(title="x", url="u", source="s",
+                                           note="页面不存在 (404)", probe_cooled=True)))
+
 
         # -----------------------------------------------------------------
         print("\n—— 护栏：全清要显式确认 ——")

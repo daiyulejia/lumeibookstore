@@ -86,6 +86,17 @@ SAVE_MIN_INTERVAL = 1.0
 # 站点「不健康」的判定门槛：成功过 0 次、失败 ≥ 3 次
 UNHEALTHY_FAILS = 3
 
+# 书连续失败几次就摘掉（2026-12-13）。
+#
+# ⚠ 为什么需要它：`fail >= 3 and fail > ok*2` 这条比值线只服务"从成功过的书"。
+#   一本历史上 ok=9 的书后面永久 404 时，要 **19 次**失败才越线 —— 而一次失败
+#   只有在"有人搜到它、并且我们去开它的页"时才发生。于是它一天最多记 1~2 笔，
+#   十来天里每一轮都稳稳占走候选名额（2026-12-13《遥远的救世主》唯一候选
+#   就是一条 404 的聚合页，`ok=9 fail=0`）。
+#   判据要问"它怎么回来"（11-17 母题）：连续失败是**当下**的事实，
+#   不该被两个月前的成功史稀释；连续成功一次就清零（`note_book(ok=True)`）。
+BOOK_FAIL_STREAK_MAX = 3
+
 # 「模板打开的根本不是搜索结果页」—— 连续几次、且从没搜出过东西，就作废这个模板。
 #
 # ⚠ 这条修的是「可搜源数量是虚的」（2026-10-22 线上实测）。
@@ -2072,6 +2083,22 @@ def site_fault_breakdown() -> dict:
 # ---------------------------------------------------------------------------
 # 书
 # ---------------------------------------------------------------------------
+def _is_search_page_url(url: str) -> bool:
+    """这条 URL 是站内搜索/聚合页吗？—— **委托** `websearch._is_search_page`。
+
+    ⚠ 判据只许有一份（2026-12-13）。12-07 把"聚合页不能占候选名额"的判据
+      装在了 `websearch._add()` 上，而这条 URL 早就在**来源库**里躺着
+      （`fanqienovel.com/keyword/7340416196564551731`，`ok=9`、33 章，
+       标题「遥远的救世主原著免费 相关帖子」）。联网那条路剔干净了，
+       库这条路原样把它交回来 —— 同一个判据装在两个入口中的一个上，
+       等于没装（11-06 母题）。这里不复制实现，只做委托：
+       改口径只需要改 `websearch._is_search_page` 一处。
+    """
+    from .websearch import _is_search_page
+
+    return _is_search_page(url)
+
+
 def note_book(
     url: str,
     *,
@@ -2106,6 +2133,15 @@ def note_book(
     url = (url or "").strip()
     if not url:
         return
+    if _is_search_page_url(url):
+        # 收录侧就挡住（2026-12-13）。不挡住的话，这条"书"会被 `find_books()`
+        # 当成真书页交回候选池：它标题里带全书名，`score()` 给满分，
+        # `rank()` 认为"已经找到高分结果"不再凑数 —— 唯一名额被一条 404 占走，
+        # 日志写 `候选=1 成书=1` 读起来像"找到了"，用户一个字都读不到。
+        # 收手可以，不许沉默：点名 + 落事件，复盘时能看见"谁被婉拒"。
+        log_event(logger, "book.reject", 地址=url[:90],
+                  标题=(title or "")[:30], 理由="搜索/聚合页（开不出目录）")
+        return
     with _lock:
         db = _load()
         cur = db["books"].setdefault(url, {})
@@ -2130,8 +2166,12 @@ def note_book(
         if ok:
             cur["ok"] = int(cur.get("ok", 0)) + 1
             cur["last_ok"] = _now()
+            # 成功一次就清零 —— 判据问的是"**连续**失败"，不是"历史失败"。
+            # 不清零的话，几个月前那 3 笔旧账会把一本刚修好的书永远挡在外面。
+            cur["fail_streak"] = 0
         else:
             cur["fail"] = int(cur.get("fail", 0)) + 1
+            cur["fail_streak"] = int(cur.get("fail_streak", 0)) + 1
         if "first_seen" not in cur:
             cur["first_seen"] = _now()
         cur["last_check"] = _now()
@@ -2159,6 +2199,11 @@ def is_book_healthy(book: dict) -> bool:
         return False
     # 影视站的书一律不健康（同 is_healthy）
     if book.get("video_blocked"):
+        return False
+    # 连续失败到底就摘掉 —— 与下面的终身比值**两回事**（2026-12-13）：
+    # 比值问"这条地址长期表现如何"，连续失败问"它现在还活着吗"。
+    # 一条 404 的地址，历史 ok 再多也开不出目录。
+    if int(book.get("fail_streak", 0) or 0) >= BOOK_FAIL_STREAK_MAX:
         return False
     ok = int(book.get("ok", 0))
     fail = int(book.get("fail", 0))
@@ -2202,8 +2247,15 @@ def find_books(keyword: str, *, limit: int = 10) -> list[dict]:
     if not kw:
         return []
     out: list[tuple[tuple, str, dict]] = []
+    stale_pages = 0
     for url, b in books().items():
         if not is_book_healthy(b):
+            continue
+        # 读侧也要挡（2026-12-13）：写入侧今天是新装的闸门，而库里已经躺着
+        # 12-07 之前收录的聚合页 —— 只装写入侧 = 老数据天天照旧占名额。
+        # 挡住要留痕（数字 + 一个例子），否则"候选怎么少了一条"又只能靠猜。
+        if _is_search_page_url(url):
+            stale_pages += 1
             continue
         t = _norm(b.get("title", ""))
         if not t:
@@ -2215,6 +2267,9 @@ def find_books(keyword: str, *, limit: int = 10) -> list[dict]:
         else:
             continue
         out.append(((rank, -int(b.get("chapters", 0)), -int(b.get("ok", 0))), url, b))
+    if stale_pages:
+        logger.info("来源库跳过搜索/聚合页 %d 条（历史脏数据，开不出目录）",
+                    stale_pages)
     out.sort(key=lambda x: x[0])
     res = []
     for _k, url, b in out[:limit]:

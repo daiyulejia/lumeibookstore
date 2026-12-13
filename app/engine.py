@@ -35,6 +35,31 @@ from .utils import fast_mode, fetch_text, host_of
 logger = logging.getLogger("novel.engine")
 
 
+# 「这本书的地址已经不存在了」—— 明确的 404 / 页面不存在。
+#
+# ⚠ 只认**明确**的"没有"。超时、连不上、被反爬拦下都不算：那些站可能只是
+#   这一秒慢，把一本好书记成死书，它要连续 3 次才会被摘掉（见
+#   `registry.BOOK_FAIL_STREAK_MAX`），而摘掉之后**没有人会再去验它**。
+#   少记一笔只是慢一天，误杀一本是用户再也搜不到。
+_BOOK_GONE_MARKS = ("页面不存在", "404", "Not Found")
+
+
+def book_address_gone(r: "BookResult") -> bool:
+    """这次探测失败，能归因为「这条书地址已经没了」吗？（2026-12-13）
+
+    为什么要单独判一次：`verify.fail` 原来只写日志、**不回流到书的账上**，
+    于是来源库里一条 404 的地址永远 `ok=9 fail=0`、永远"健康"、永远被
+    `find_books()` 交回候选池。2026-12-13《遥远的救世主》三次搜索里两次
+    只拿到这一条 404（`候选=1 成书=1 可读=0`），日志读起来像"找到了"。
+
+    与 `probe_cooled` 分开：那是**我们自己**的同域冷却，一个请求都没发。
+    """
+    if getattr(r, "probe_cooled", False):
+        return False
+    note = r.note or ""
+    return any(m in note for m in _BOOK_GONE_MARKS)
+
+
 def _log_trip(name: str, seconds: float, why: str) -> None:
     """把「熔断了多久」写成一句人话。
 
@@ -1920,6 +1945,17 @@ class Engine:
                                   书名=r.title[:30],
                                   原因=(r.note or "未知")[:60],
                                   耗时=f"{r.probe_ms}ms")
+                        # 书死了要记账（2026-12-13）。不记的话，来源库里
+                        # 这条地址永远 `fail=0`、永远健康、每一轮都占走名额 ——
+                        # 而它恰恰是冷门书**唯一**的候选（`rank()` 认为
+                        # "已经找到高分结果"就不再去凑数了）。
+                        # 只回写**库里已有的**地址：搜索引擎给的临时死链
+                        # 不必在库里凭空造一条 fail=1 的幽灵记录。
+                        if book_address_gone(r):
+                            from . import registry as _reg
+                            if _reg.known_book(r.url):
+                                _reg.note_book(r.url, host=host_of(r.url),
+                                               ok=False)
                 if hit_enough:
                     break
         finally:

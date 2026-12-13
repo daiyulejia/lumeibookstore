@@ -3132,6 +3132,50 @@ MUTATIONS: list[Mutation] = [
              '                len(found), first_n,',
              WEBSEARCH_TEST),
 
+    # --------- 来源库自己也不许把搜索/聚合页当书（tools/test_registry.py ⑨f/⑨g）----
+    # 2026-12-13 现场（本机 8123，同一本《遥远的救世主》连搜三次）：
+    #   09:21:54 候选=1 成书=1 确切=0 可读=0 联网发现=1
+    #   09:21:58 verify.fail 源=web 书名="遥远的救世主原著免费 相关帖子"
+    #            原因="页面不存在 (404)"
+    # 这条"书"就是 12-07 那条番茄 `/keyword/<id>` 聚合页 —— 联网那条路当时
+    # 剔干净了，**来源库这条路原样把它交回来**：`from_registry()` 命中即返回、
+    # 连搜索引擎都不问，于是唯一候选是它，它 404，整轮交白卷。
+    # 三处突变要证明：收录侧、读侧、连续失败出口各自都有牙。
+    Mutation("书账", "收录侧不挡聚合页（醒来又是一条 404 占名额）",
+             REGISTRY,
+             '    if _is_search_page_url(url):\n'
+             '        # 收录侧就挡住（2026-12-13）',
+             '    if False:\n'
+             '        # 收录侧就挡住（2026-12-13）',
+             REGISTRY_TEST),
+    Mutation("书账", "读侧不挡老数据（只装写入侧＝老脏数据天天照旧占名额）",
+             REGISTRY,
+             '        if _is_search_page_url(url):\n'
+             '            stale_pages += 1',
+             '        if False:\n'
+             '            stale_pages += 1',
+             REGISTRY_TEST),
+    Mutation("书账", "连续失败不累加（死链永远 fail_streak=0、永远健康）",
+             REGISTRY,
+             '            cur["fail_streak"] = int(cur.get("fail_streak", 0)) + 1',
+             '            cur["fail_streak"] = 0',
+             REGISTRY_TEST),
+    Mutation("书账", "健康判据不看连续失败（回到 fail>ok*2，等于要 19 次）",
+             REGISTRY,
+             '    if int(book.get("fail_streak", 0) or 0) >= BOOK_FAIL_STREAK_MAX:',
+             '    if False:',
+             REGISTRY_TEST),
+    Mutation("书账", "探测失败不回流（verify.fail 只写日志，库里永远 fail=0）",
+             ENGINE,
+             '                        if book_address_gone(r):',
+             '                        if False:',
+             REGISTRY_TEST),
+    Mutation("书账", "自限流也回流（把我们打太快记成「这本书没了」）",
+             ENGINE,
+             '    if getattr(r, "probe_cooled", False):\n        return False',
+             '    if False:\n        return False',
+             REGISTRY_TEST),
+
     # ------------- 站内搜索「停用 / 复活」（tools/test_search_park.py）-------------
     # 2026-12-08：`is_healthy` 对可搜源用的是**终身比值**，于是"成功后一直失败"
     # 的站永远判不死 —— 当天 8 个可搜源里 3 个（384g 每轮 403、xkushu 连不上、
