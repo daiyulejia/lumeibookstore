@@ -160,6 +160,9 @@ def from_registry(keyword: str, *, limit: int = 8) -> list[BookResult]:
         )
         r.cover = b.get("cover", "") or ""
         r.chapter_count = int(b.get("chapters", 0) or 0)
+        # 这条地址**失败过几次**要跟着走（2026-12-14）：联网来源拿它判断
+        # "库里有"能不能当"已经找到了"。不是健康度，是"现在还活着吗"。
+        r.lib_fail_streak = int(b.get("fail_streak", 0) or 0)
         host = b.get("host", "")
         r.note = f"来自 {registry.site_label(host)}" if host else ""
         out.append(r)

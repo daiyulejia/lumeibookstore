@@ -15,12 +15,35 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 
 from .. import discovery, registry, webfetch
+from ..logging_setup import log_event
 from ..models import Book, BookResult, Chapter
 from ..utils import fetch_text, host_of
 from .base import Source, check_content_quality, note_for_exception, tidy_content
+
+logger = logging.getLogger("novel.web")
+
+
+def _merge_by_url(lib: list[BookResult], fresh: list[BookResult]) -> list[BookResult]:
+    """把「库里命中」和「这次联网找到的」并成一串，按地址去重。
+
+    ⚠ 为什么不能直接 `lib + fresh`：同一本书页常常两边都有（库里那条
+      正是上次联网收下来的），不去重会让同一个地址占两个候选名额，
+      探测预算白烧一半。库里的排前面（不用再抓，`page_of` 还有缓存）。
+    """
+    seen: set[str] = set()
+    out: list[BookResult] = []
+    for it in list(lib) + list(fresh):
+        u = getattr(it, "url", "") or ""
+        if u:
+            if u in seen:
+                continue
+            seen.add(u)
+        out.append(it)
+    return out
 
 
 class DiscoveredSource(Source):
@@ -48,18 +71,40 @@ class DiscoveredSource(Source):
     def search(self, keyword: str) -> list[BookResult]:
         # 1) 先看来源库 —— 搜过一次的书不用再上网搜
         hit = discovery.from_registry(keyword)
-        if hit:
+        # 「库里有」只有**这条地址没失败过**时才算「已经找到了」（2026-12-14）。
+        # 旧写法是「命中即 return」：库里躺着一条 404 的书页（`ok=9/33章`，
+        # 标题还带全书名），每轮都先命中 → 整轮搜索引擎**一次不问** →
+        # 唯一候选就是那条死链 → `候选=1 成书=1 可读=0`，日志还写 `联网核=-`
+        # （"-" 的定义是"没跑过"，于是"跑了但被库挡住"与"压根没跑"合成一笔，
+        #  与 11-19 / 12-03 同一母题）。
+        # 更要命的是**重试也救不回来**：引擎的"本地没一条可读、出去找"这条路
+        # 调的还是这个 `search()`，于是又命中同一条死链 —— 结构性死循环，
+        # 只有连着失败 3 次把那本书摘掉才出得去（而失败只在有人搜它时才记）。
+        stale = [r for r in hit if int(getattr(r, "lib_fail_streak", 0) or 0) >= 1]
+        if hit and not stale:
             if self.log:
                 try:
                     self.log("来源库命中", f"{len(hit)} 本（联网发现攒下来的）", True)
                 except Exception:  # noqa: BLE001
                     pass
-            self.last_tally = {}
+            # 不要把账清成 `{}`：那会被渲染成 `联网核=-`，而这一轮**确实拿到了
+            # 候选**（只是没跑引擎）。一格 `库命中=N` 才能把两件事分开。
+            self.last_tally = {"registry_hit": len(hit)}
             return hit
-        # 2) 库里没有 → 出去找
+        if stale:
+            # 命中但地址失败过 → 照样出去找。库命中仍然带回去（也许只是偶发
+            # 404），但**不许拿它当"不用再问了"的理由**。
+            log_event(logger, "book.stale", 书名=keyword[:30],
+                      库里=len(hit), 曾失败=len(stale),
+                      地址=(stale[0].url or "")[:90])
+        # 2) 库里没有 / 命中的都失败过 → 出去找
         out = discovery.discover(keyword, log=self.log)
         self.last_tally = discovery.last_tally()
-        return out
+        # 账本要能回答"这轮的候选是谁给的"：库 / 引擎各几条，别混成一笔。
+        self.last_tally["registry_hit"] = len(hit)
+        if stale:
+            self.last_tally["registry_stale"] = len(stale)
+        return _merge_by_url(hit, out)
 
     # ------------------------------------------------------------------
     # 目录

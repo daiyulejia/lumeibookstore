@@ -1366,6 +1366,75 @@ def main() -> int:
 
 
         # -----------------------------------------------------------------
+        print("\n—— ⑨h 库命中一条「失败过的地址」→ 不许把整轮联网关掉 ——")
+        from app import discovery as _D
+        from app.engine import web_ledger as _wl
+        from app.sources.web import DiscoveredSource as _DW
+
+        _fast = "https://fast.example.com/book/1"
+        _calls: list[str] = []
+        _old_discover = _D.discover
+        _D.discover = lambda kw, log=None: (_calls.append(kw) or [])
+        try:
+            # ① 基线：健康的库命中仍走快路
+            R.note_book(_fast, title="夜航西飞", host="fast.example.com",
+                        chapters=9)
+            _w1 = _DW()
+            _o1 = _w1.search("夜航西飞")
+            check("健康的库命中不联网（快路保住）", not _calls, str(_calls))
+            check("快路仍交回库里的那本书",
+                  any((getattr(r, "url", "") or "") == _fast for r in _o1),
+                  str([getattr(r, "url", "") for r in _o1]))
+            check("★ 快路也要留账 库命中=1（原来清成 {} 打 -）",
+                  (_w1.last_tally or {}).get("registry_hit") == 1,
+                  str(_w1.last_tally))
+            check("★ 联网核写成 库命中=1，不再是 -",
+                  _wl(_w1.last_tally).get("联网核", "").startswith("库命中=1"),
+                  str(_wl(_w1.last_tally)))
+
+            # ② 这条地址失败过一次 → 必须去问引擎
+            R.note_book(_fast, ok=False)
+            check("失败 1 次仍算健康（不是被判死的书）",
+                  R.is_book_healthy(R.known_book(_fast)),
+                  str(R.known_book(_fast))[:120])
+            _calls.clear()
+            _w2 = _DW()
+            _o2 = _w2.search("夜航西飞")
+            check("★ 库命中但失败过 → 必须问引擎一次", _calls == ["夜航西飞"],
+                  str(_calls))
+            check("★ 库命中仍带回去（引擎 0 条时不许更差）",
+                  any((getattr(r, "url", "") or "") == _fast for r in _o2),
+                  str([getattr(r, "url", "") for r in _o2]))
+            check("账上写清 曾失败=1",
+                  (_w2.last_tally or {}).get("registry_stale") == 1,
+                  str(_w2.last_tally))
+            check("★ 联网核 点出「曾失败→仍出去找」",
+                  "仍出去找" in _wl(_w2.last_tally).get("联网核", ""),
+                  str(_wl(_w2.last_tally)))
+
+            # ③ 库和引擎给同一条地址 → 去重（别让一个地址占两个探测名额）
+            _calls.clear()
+            _same = _BR(title="夜航西飞", url=_fast, source="web")
+            _D.discover = lambda kw, log=None: (_calls.append(kw) or [_same])
+            _w3 = _DW()
+            _o3 = _w3.search("夜航西飞")
+            check("同一地址库与引擎各一份 → 合并成 1 条",
+                  len([r for r in _o3 if getattr(r, "url", "") == _fast]) == 1,
+                  str([getattr(r, "url", "") for r in _o3]))
+
+            # ④ 反向：库里没这本书 → 原路（库里命中数为 0，别把账做假）
+            _D.discover = lambda kw, log=None: (_calls.append(kw) or [])
+            _calls.clear()
+            _w4 = _DW()
+            _w4.search("库里没有的书")
+            check("库里没有 → 出去找，且账上 库命中=0",
+                  _calls == ["库里没有的书"]
+                  and not (_w4.last_tally or {}).get("registry_hit"),
+                  f"{_calls} / {_w4.last_tally}")
+        finally:
+            _D.discover = _old_discover
+
+        # -----------------------------------------------------------------
         print("\n—— 护栏：全清要显式确认 ——")
         # 先落一次盘：缩水护栏是拿「盘上那份」当基准的，
         # 上面这些 note_* 都还压在内存里（落盘有 1 秒节流）

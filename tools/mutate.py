@@ -107,6 +107,10 @@ MOTION_TEST = ROOT / "tools" / "test_motion.py"
 RANKS_TEST = ROOT / "tools" / "test_ranks.py"
 OFFTOPIC_TEST = ROOT / "tools" / "test_offtopic.py"
 REGISTRY_TEST = ROOT / "tools" / "test_registry.py"
+# 联网来源（`app/sources/web.py`）—— 2026-12-14 纳入反证。
+# ⚠ 失败方式全静默：库里命中一条 404 就把整轮引擎关掉，日志只写
+#   `联网核=-`（"-"= 没跑过），读起来与"本地够用、不必联网"一模一样。
+WEBSRC = ROOT / "app" / "sources" / "web.py"
 # 夜间复核的终点 + 站点限速（tools/test_reverify.py）—— 2026-11-12。
 # ⚠ 失败方式：6 个站每夜 3 轮、36+ 请求、零结论，日志写着"没结论 6"，
 #   看起来像"这批站有点怪"，实际是**判据自己没有终点**，外加把站点的
@@ -3270,6 +3274,36 @@ MUTATIONS: list[Mutation] = [
              "        return max(0, self.completed - len(set(self.blocked)))",
              "        return max(0, self.completed)",
              SRCLEDGER_TEST),
+
+    # ---- 库命中短路（2026-12-14）------------------------------------------
+    # 这一组盯的是「命中即 return」：库里一条 404 的书页，把整轮联网关掉，
+    # 而重试走的是同一个 search()，于是结构性出不去。
+    # 12-13 只把「聚合页」挡在收录/读取两处，治不了"站把 /book/123 删了"。
+    Mutation("库短路", "命中即返回（一条死链又能把整轮联网关掉）",
+             WEBSRC,
+             "        if hit and not stale:",
+             "        if hit:",
+             REGISTRY_TEST),
+    Mutation("库短路", "不看失败史（把「曾失败过」当成「已经找到了」）",
+             WEBSRC,
+             '        stale = [r for r in hit if int(getattr(r, "lib_fail_streak", 0) or 0) >= 1]',
+             "        stale = []",
+             REGISTRY_TEST),
+    Mutation("库短路", "快路把账清成 {}（联网核又变成 -，跑了与没跑合成一笔）",
+             WEBSRC,
+             '            self.last_tally = {"registry_hit": len(hit)}',
+             "            self.last_tally = {}",
+             REGISTRY_TEST),
+    Mutation("库短路", "库命中不再带回去（引擎 0 条时比原来更差）",
+             WEBSRC,
+             "        return _merge_by_url(hit, out)",
+             "        return out",
+             REGISTRY_TEST),
+    Mutation("库短路", "联网核 里不写「曾失败→仍出去找」（账上空一格）",
+             ENGINE,
+             '            s += f"(曾失败{tally[\'registry_stale\']}→仍出去找)"',
+             '            s += ""',
+             REGISTRY_TEST),
 ]
 
 

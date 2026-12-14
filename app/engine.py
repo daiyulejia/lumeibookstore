@@ -433,6 +433,16 @@ def web_ledger(tally: Optional[dict]) -> dict:
         # 没跑过联网（本地就有）→ 打 `-`，不补 0：`0→0` 会被读成"核了 0 个"
         return {"联网核": "-"}
 
+    # 候选是**直接从来源库**拿的、引擎一次没问（2026-12-14）。
+    # 以前这里被清成 `{}` → 打 `-`，而 `-` 的定义是"没跑过"；
+    # 于是「库里有、所以不用联网」与「压根用不上联网」长得一模一样，
+    # 而库里那条如果已经 404，复盘看到的是一片空白（12-13《遥远的救世主》）。
+    if "cands" not in tally:
+        s = f"库命中={tally.get('registry_hit', 0)}"
+        if tally.get("registry_stale"):
+            s += f"(曾失败{tally['registry_stale']}→仍出去找)"
+        return {"联网核": s}
+
     def _pack(names: list[str]) -> str:
         if not names:
             return ""
@@ -452,6 +462,12 @@ def web_ledger(tally: Optional[dict]) -> dict:
         # 明知判死还去开的那一个（2026-11-21）。不写这一格，
         # 复盘时会看到「这一轮多花了 10 秒」却找不到出处。
         s += f" 复核={len(rc)}{_pack(rc)}"
+    if tally.get("registry_hit"):
+        # 来源库先命中了几条（本轮仍然问了引擎）。不写的话，
+        # 复盘分不清「引擎自己找到的」和「库里本来就有、顺带交回来的」。
+        s += f" 库命中={tally['registry_hit']}"
+        if tally.get("registry_stale"):
+            s += f"(曾失败{tally['registry_stale']})"
     if tally.get("unchecked"):
         s += f" 未核={tally['unchecked']}"
     # 候选是谁给的：分不清「百度一条没返回」和「返回了但被截掉」就复盘不了。
