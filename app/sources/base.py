@@ -279,7 +279,19 @@ class Source(ABC):
             return {"ok": False, "chars": 0, "note": note_for_exception(e)}
 
         if not text.strip():
-            # 单章接口没实现（单页来源），交给子类覆写，这里不误判
+            # ⚠ 空串有两种结局，必须分开（2026-12-15）：
+            #   ① `fetch_chapter` 还是本类占位（没覆写）→ 这个来源**没有单章接口**
+            #      （Gutenberg 这类单页来源）→ 没法抽，交白卷 `ok=None`；
+            #   ② 子类**实现了** `fetch_chapter`，却返回空串 —— 要么章节页本身是
+            #      空壳（wyshu《鬼吹灯》472 章每页 `<article>` 里 0 字），要么子类把
+            #      抓取异常吞成了 `""`（kunnu8/xbqg5200/web 模板都是）→ 这是
+            #      **正文抓不到**，必须判假。
+            #   原来两者同为 `ok=None`，而 `BookResult.readable` 把「抽过但没结论」
+            #   当可读（那是给单页来源留的口子）→ ② 也被算成可读。线上《鬼吹灯》
+            #   真机复现：`可读=4 正文=真2/假0/未验2`，其中 wyshu 那本一个字都没有。
+            if type(self).fetch_chapter is not Source.fetch_chapter:
+                return {"ok": False, "chars": 0,
+                        "note": "目录能打开，但正文抓不到（章节页为空或抓取失败）"}
             return {"ok": None, "chars": 0, "note": ""}
 
         ok, note = check_content_quality(text)

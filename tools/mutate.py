@@ -128,6 +128,10 @@ HEALTH_PY = ROOT / "app" / "sourcehealth.py"
 # 源自己的墙钟上限（tools/test_source_budget.py）
 WIKI = ROOT / "app" / "sources" / "wikisource.py"
 BUDGET_SRC_TEST = ROOT / "tools" / "test_source_budget.py"
+# 正文抽样判据（tools/test_sample_truth.py）—— 2026-12-15。
+# ⚠ 失败方式全静默：空壳章节页 / 预算截断都落到 ok=None，被 readable 当可读，
+#   日志写 `可读=4 正文=真2/未验2` 读起来像 4 本都验过。
+SAMPLE_TEST = ROOT / "tools" / "test_sample_truth.py"
 # wyshu 是第二条「没有自带上限」的源 —— 建索引 8 次 + 拼音兜底 8 次
 # 串行无上限，卡住时能把整轮搜索拖满 20s（见 tools/test_source_budget.py ⑥~⑩）
 WYSHU = ROOT / "app" / "sources" / "wyshu.py"
@@ -1195,14 +1199,18 @@ MUTATIONS: list[Mutation] = [
              "                for fut in done_now:\n"
              "                    try:\n"
              "                        r = fut.result()\n"
-             "                    except Exception as e:  # noqa: BLE001",
+             "                    except Exception as e:  # noqa: BLE001\n"
+             "                        r = futs[fut]\n"
+             "                        r.available = False",
              "                    waiting, timeout=left,\n"
              "                    return_when=FIRST_COMPLETED)\n"
              "                hit_enough = False\n"
              "                for fut in done_now:\n"
              "                    try:\n"
              "                        r = fut.result()\n"
-             "                    except Exception as e:  # noqa: BLE001",
+             "                    except Exception as e:  # noqa: BLE001\n"
+             "                        r = futs[fut]\n"
+             "                        r.available = False",
              BUDGET_TEST),
     Mutation("重复探", "探测账本不记轮次（重复探测在日志里看不出来）",
              ENGINE,
@@ -1230,18 +1238,18 @@ MUTATIONS: list[Mutation] = [
              "                for fut in done_now:\n"
              "                    try:\n"
              "                        r = fut.result()\n"
-             "                    except Exception:  # noqa: BLE001\n"
-             "                        r = futs[fut]\n"
-             "                        r.sample_ok = None",
+             "                    except Exception as e:  # noqa: BLE001\n"
+             "                        # 抽样线程自己炸了 = 没拿到正面证据 → 判假，不能留 ok=None\n"
+             "                        # （ok=None 在 readable 里是「来源无单章接口」的通行证）。",
              "                    waiting, timeout=left,\n"
              "                    return_when=FIRST_COMPLETED)\n"
              "                hit_enough = False\n"
              "                for fut in done_now:\n"
              "                    try:\n"
              "                        r = fut.result()\n"
-             "                    except Exception:  # noqa: BLE001\n"
-             "                        r = futs[fut]\n"
-             "                        r.sample_ok = None",
+             "                    except Exception as e:  # noqa: BLE001\n"
+             "                        # 抽样线程自己炸了 = 没拿到正面证据 → 判假，不能留 ok=None\n"
+             "                        # （ok=None 在 readable 里是「来源无单章接口」的通行证）。",
              BUDGET_TEST),
 
     # ------- 目录识别：slug 章节 id / 散文集目录（2026-10-31） -------
@@ -3304,6 +3312,40 @@ MUTATIONS: list[Mutation] = [
              '            s += f"(曾失败{tally[\'registry_stale\']}→仍出去找)"',
              '            s += ""',
              REGISTRY_TEST),
+
+    # ---- 正文抽样判据（2026-12-15）----------------------------------------
+    # 盯的是「空壳章节页 / 预算截断」被 readable 算成可读：
+    # 线上《鬼吹灯》`可读=4 正文=真2/假0/未验2`，其中 wyshu 472 章每页 0 字。
+    Mutation("抽样判据", "空壳章节页回到 ok=None（readable 又当可读放行）",
+             BASE,
+             "            if type(self).fetch_chapter is not Source.fetch_chapter:",
+             "            if False:",
+             SAMPLE_TEST),
+    Mutation("抽样判据", "正文抓不到但不点名（判假只剩一个空原因）",
+             BASE,
+             '                        "note": "目录能打开，但正文抓不到（章节页为空或抓取失败）"}',
+             '                        "note": ""}',
+             SAMPLE_TEST),
+    Mutation("抽样判据", "预算收手时不标截断（没验完的候选留在原地）",
+             ENGINE,
+             "            leftovers = [r for _f, r in futs.items() if not r.sampled]",
+             "            leftovers = []",
+             SAMPLE_TEST),
+    Mutation("抽样判据", "截断标记写成 False（后台线程跑完还会写回成可读）",
+             ENGINE,
+             "                r.sample_cut = True",
+             "                r.sample_cut = False",
+             SAMPLE_TEST),
+    Mutation("抽样判据", "账本不打「未抽=N」（被砍的候选沉默消失）",
+             ENGINE,
+             '        s += f"/未抽{unsampled}"',
+             '        s += ""',
+             SAMPLE_TEST),
+    Mutation("抽样判据", "stats 的 sample_unsampled 恒 0（整轮搜索账本看不到未抽）",
+             ENGINE,
+             "                    1 for r in results if r.available and not r.sampled),",
+             "                    0),",
+             SAMPLE_TEST),
 ]
 
 

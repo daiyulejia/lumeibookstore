@@ -58,6 +58,13 @@ class BookResult:
     sample_chars: int = 0           # 抽样章节的正文字数
     sample_note: str = ""           # 抽样发现的问题
     sampled: bool = False           # **有没有真的去抽过**（区别「没抽」和「抽了但没结论」）
+    # 这一本在抽样收手（预算到点 / 提前收手 / 客户端断开）时**还没跑完** → 被砍掉。
+    # ⚠ 为什么要单列（2026-12-15）：`_sample_one` 原来在调 `src.sample()` **之前**
+    #   就把 `sampled=True` 写死，预算到点后还在跑的候选 `sample_ok` 仍是 None
+    #   → `readable` 按「抽过但没结论」判**可读**。线上《鬼吹灯》第一次探针
+    #   `正文=验4/真2/假0/未验2` + 「抽样超预算」，`可读=4` —— 2 本没验完的
+    #   被当成能读。被砍的候选要能被 `_sample_one` 认出来（跑完了也别写回字段）。
+    sample_cut: bool = False
 
     source_display: str = ""        # 来源中文名（探测时回填）
     library_id: str = ""            # 已入书架的话给出 id

@@ -493,15 +493,20 @@ def sample_ledger(stats: Optional[dict]) -> dict:
       正文抽样回 `sample_ok=False note=连接被拒绝`，**日志里一个字都没有**。
       用户拿到一张点进去不能读的卡，日报照着日志写"这一轮成功"。
 
-    格式：`验3/真1/假2(axxsw.net:连接被拒绝,xxx:登录页)/未验4`
+    格式：`验3/真1/假2(axxsw.net:连接被拒绝,xxx:登录页)/未验4[/未抽2]`
       · 验 = 真的抽过几本（`sample` 关掉时打 `-`）
       · 真 = 判真几本    · 假 = 判假几本（**点名 host + 原因**）
-      · 未验 = 抽过但没结论（来源没有单章接口） + 压根没轮到抽的
+      · 未验 = 抽过但没结论（来源没有单章接口，按约定算可读）
+      · 未抽 = 目录可达但从没轮到抽 / 被预算砍掉（**不算可读**，有才打）
+        2026-12-15 补：原来这一格不存在，被砍的候选留在 `sampled=True + ok=None`
+        里被算成可读（《鬼吹灯》`可读=4 真2`），而真正的「抽过但无接口」与
+        「压根没抽」挤在同一格「未验」里，读者分不清 4 本里哪 2 本真验过。
 
     ⚠ 判假必须点名。只给数字的话，复盘知道"有一本读不了"，
       却不知道是哪个站 —— 下一轮还会把它当可用候选端给用户。
     """
-    if not stats or not stats.get("sampled"):
+    if not stats or (not stats.get("sampled")
+                     and not stats.get("sample_unsampled")):
         # 没跑过抽样（调用方关掉了 sample）→ 打 `-`，不补 0：
         # `验0/真0/假0` 会被读成"抽了但都不行"，那是另一件事。
         return {"正文": "-"}
@@ -509,10 +514,15 @@ def sample_ledger(stats: Optional[dict]) -> dict:
     head = ",".join(f"{h}:{(w or '')[:12]}" for h, w in failed[:3])
     tail = f"+{len(failed) - 3}" if len(failed) > 3 else ""
     fail_s = f"{len(failed)}({head}{tail})" if failed else "0"
-    return {"正文": (f"验{stats.get('sampled', 0)}"
-                     f"/真{stats.get('sample_ok_n', 0)}"
-                     f"/假{fail_s}"
-                     f"/未验{stats.get('sample_unverified', 0)}")}
+    s = (f"验{stats.get('sampled', 0)}"
+         f"/真{stats.get('sample_ok_n', 0)}"
+         f"/假{fail_s}"
+         f"/未验{stats.get('sample_unverified', 0)}")
+    # 截断也不许沉默：可达却没轮到的候选单开一格（否则 可达 > 验+未验 追不平）。
+    unsampled = int(stats.get("sample_unsampled") or 0)
+    if unsampled:
+        s += f"/未抽{unsampled}"
+    return {"正文": s}
 
 
 def _pool_note(pool_before: int) -> str:
@@ -1687,6 +1697,10 @@ class Engine:
                     for r in results if r.sample_ok is False],
                 "sample_unverified": sum(
                     1 for r in results if r.sampled and r.sample_ok is None),
+                # 目录可达、却连抽样机会都没轮到的（预算到点 / 提前收手 / 断开）。
+                # 它们**不算可读** —— 可读要有正面证据，没抽就是没证据。
+                "sample_unsampled": sum(
+                    1 for r in results if r.available and not r.sampled),
                 "sources_queried": len(targets),
                 # 开搜时的「可搜源」个数（-1 = 没取到）。收尾时再数一遍，
                 # `pool_note` 就是 `22→15` —— 差值 = **这次搜索顺手废掉的
@@ -2136,9 +2150,13 @@ class Engine:
                 for fut in done_now:
                     try:
                         r = fut.result()
-                    except Exception:  # noqa: BLE001
+                    except Exception as e:  # noqa: BLE001
+                        # 抽样线程自己炸了 = 没拿到正面证据 → 判假，不能留 ok=None
+                        # （ok=None 在 readable 里是「来源无单章接口」的通行证）。
                         r = futs[fut]
-                        r.sample_ok = None
+                        r.sampled = True
+                        r.sample_ok = False
+                        r.sample_note = note_for_exception(e)
                     if on_verified:
                         on_verified(r)
                     if r.sample_ok:
@@ -2151,25 +2169,45 @@ class Engine:
                 if hit_enough:
                     break
         finally:
+            # 收手（超预算 / 提前收手 / 客户端断开）时**还没验完**的候选：
+            # 标成「被截断」，并由 `_sample_one` 保证不再回写字段。
+            # 不标的话它们 `sampled=True`（旧代码在调 sample 之前就写死）且
+            # `sample_ok=None` → `readable` 把「没验完」当成「抽过但没结论」
+            # → 算成可读（2026-12-15 线上《鬼吹灯》：抽样超预算，可读=4 / 真2）。
+            leftovers = [r for _f, r in futs.items() if not r.sampled]
+            for r in leftovers:
+                r.sample_cut = True
+            if leftovers:
+                names = "、".join((r.title or r.source)[:12] for r in leftovers[:5])
+                more = f"+{len(leftovers) - 5}" if len(leftovers) > 5 else ""
+                logger.info("抽样收手时还有 %d 本没验完（不算可读）：%s%s",
+                            len(leftovers), names, more)
             pool.shutdown(wait=False, cancel_futures=True)
 
         return aborted
 
     def _sample_one(self, r: BookResult) -> BookResult:
+        if r.sample_cut:
+            return r
         src = self._find_source(r.source)
         if src is None:
             return r
-        # 先打上「抽过了」的标记，再去抽。
-        # 抽样抛异常时 ok 仍然是 None，但 sampled 已经为 True ——
-        # 这样「抽了但没结论」和「压根没抽」就分得开了（见 BookResult.readable）。
-        r.sampled = True
+        # ⚠ `sampled=True` 只在真的拿到结果之后才写（2026-12-15）：
+        #   写在调用之前的话，预算到点还没跑完的候选也是「sampled + ok=None」
+        #   → 被 `readable` 当成「抽过但没结论」算可读（一页正文都没验）。
         try:
             with fast_mode():
                 info = src.sample(r)
         except Exception as e:  # noqa: BLE001
-            r.sample_ok = None
+            if r.sample_cut:
+                return r
+            r.sampled = True
+            r.sample_ok = False
             r.sample_note = note_for_exception(e)
             return r
+        if r.sample_cut:
+            return r
+        r.sampled = True
         r.sample_ok = info.get("ok")
         r.sample_chars = int(info.get("chars") or 0)
         r.sample_note = info.get("note", "") or ""

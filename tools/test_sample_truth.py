@@ -1,0 +1,338 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+锁定「正文抽样」判据的三分法（2026-12-15）
+============================================================================
+线上真机复现《鬼吹灯》（本机 8123，当前代码）：
+
+    search.done 书名=鬼吹灯 候选=6 可达=4 可读=4
+                正文=验4/真2/假0/未验2 … 耗时ms=16925
+    日志：     抽样校验超预算，部分候选未做正文验证
+
+`可读=4` 里有 **2 本根本没验出结论**：
+
+  ① wyshu 的 472 章：目录能开、章节页 `<article class="article-post">` 是空的
+     （472 章抽 5 章全是 0 字），`fetch_chapter` 把空串/异常吞成 `""` →
+     基类 `sample()` 把空串当成「这个来源没有单章接口」→ 返回 `ok=None` →
+     `BookResult.readable` 的「抽过但没结论 = 可读」把**空壳书**放行。
+     同样形状还有 kunnu8 / xbqg5200 / web 模板 —— 凡是 `fetch_chapter`
+     实现了却返回 `""` 的源，抓取失败都会被当成"没有单章接口"。
+  ② 抽样预算到点还在跑的候选：旧 `_sample_one` 在调 `sample()` **之前**
+     就写死 `sampled=True`，`sample_ok` 仍是 None → 同样命中「抽过但无结论」
+     → 被算成可读；而日志的 `未验2` 与 `可读=4` 放在一起读，像 4 本都验过。
+
+约定（修后）：
+  · 来源**没实现** `fetch_chapter`（Gutenberg 这类单页来源）→ `ok=None`，
+    抽过算可读（保持原样，这是给它们的口子）。
+  · 来源**实现了** `fetch_chapter` 却返回空串 / 抛异常 → `ok=False`，
+    点名判假，`readable=False`。
+  · 预算/提前收手/断开时还没跑完的 → `sample_cut`、`sampled=False`，
+    `readable=False`，账本单开 `未抽=N`（不再混进 `未验`）。
+  · `_sample_one` 抛异常 → `sample_ok=False`（没拿到正面证据就是不可读），
+    不再留 `ok=None`。
+
+为什么用桩源、不跑真网络：要复现「预算到点还没跑完」只能让抽样挂住；
+真站点行为不可控，测试会变成碰运气。
+============================================================================
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app import engine as E                              # noqa: E402
+from app.models import Book, BookResult, Chapter         # noqa: E402
+from app.sources.base import Source                      # noqa: E402
+
+ok_n = 0
+bad_n = 0
+
+
+def ok(m):
+    global ok_n
+    ok_n += 1
+    print(f"  ✓ {m}")
+
+
+def bad(m):
+    global bad_n
+    bad_n += 1
+    print(f"  ✗ {m}")
+
+
+def section(t):
+    print(f"\n── {t} " + "─" * max(0, 56 - len(t)))
+
+
+KW = "鬼吹灯"
+LONG_TEXT = "白纸人和鼠友。胡八一摸了摸怀里的罗盘，又看了看远处黑黢黢的山影。" * 30
+
+
+class _FakeBase(Source):
+    """最小可用的造假源：目录 3 章，探测可开。"""
+
+    display = "假源"
+    priority = 1
+    enabled = True
+
+    def search(self, kw):
+        return [BookResult(title=kw, author="天下霸唱", source=self.name,
+                           url=f"http://{self.name}/1")]
+
+    def probe(self, r):
+        return {"ok": True, "chapters": 3, "note": "", "ms": 1}
+
+    def probe_limit(self):
+        return 4
+
+    def note_probe(self, ms):
+        pass
+
+    def get_chapters(self, r):
+        return [Chapter(index=i, title=f"第{i}章", url=f"http://{self.name}/{i}")
+                for i in (1, 2, 3)]
+
+    def fetch(self, r, progress=None, limit=None, stop=None):
+        return Book(title=r.title, source=self.name, url=r.url)
+
+
+class EmptyChapterSrc(_FakeBase):
+    """实现了 `fetch_chapter` 却永远返回空串 —— wyshu 空壳书 / 吞异常的源。"""
+    name = "silentempty"
+
+    def fetch_chapter(self, chapter):
+        return ""
+
+
+class GoodTextSrc(_FakeBase):
+    """反向：正文能读出来 → 必须判真。"""
+    name = "goodtext"
+
+    def fetch_chapter(self, chapter):
+        return LONG_TEXT
+
+
+class NoApiSrc(_FakeBase):
+    """**不**实现 `fetch_chapter` —— Gutenberg 这类单页来源，照旧 ok=None。
+
+    没有它，上面的修复可以被改成「空串一律判假」而测试照样绿，
+    那会把单页来源全都打成不可读。
+    """
+    name = "noapi"
+
+
+class BoomSampleSrc(_FakeBase):
+    """`sample()` 自己抛异常 —— 没拿到正面证据，必须判假。"""
+    name = "boomsample"
+
+    def sample(self, r, chapters=None):
+        raise RuntimeError("连接被远程关闭")
+
+
+class SlowSampleSrc(_FakeBase):
+    """抽样挂住（等 Event），用来复现「预算到点还没跑完」。"""
+    name = "slowsample"
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.finished = threading.Event()
+
+    def sample(self, r, chapters=None):
+        self.release.wait(30)
+        self.finished.set()
+        return {"ok": True, "chars": 999, "note": ""}
+
+
+def _run() -> int:
+    print("=" * 62)
+    print("正文抽样判据：空壳 / 无接口 / 异常 / 预算截断")
+    print("=" * 62)
+
+    # -----------------------------------------------------------------
+    section("1. 基类 sample() 三态分家（纯逻辑）")
+    r = BookResult(title=KW, source="silentempty", url="http://silentempty/1")
+    r.available = True      # 目录可达；可读性只看正文抽样
+    info = EmptyChapterSrc().sample(r)
+    if info.get("ok") is False:
+        ok(f"实现了 fetch_chapter 却返回空串 → ok=False（{info.get('note')}）")
+    else:
+        bad(f"空壳章节页得到 ok={info.get('ok')!r}、note={info.get('note')!r} —— "
+            f"旧行为是 None，会被 readable 当可读放行")
+    r.sample_ok = info.get("ok")
+    r.sampled = True
+    if r.readable is False:
+        ok("空壳书 readable=False（用户不会看到绿标点进去一个字没有）")
+    else:
+        bad("空壳书 readable 仍为 True —— 判据还能放行空正文")
+
+    r2 = BookResult(title=KW, source="goodtext", url="http://goodtext/1")
+    r2.available = True
+    info2 = GoodTextSrc().sample(r2)
+    r2.sample_ok = info2.get("ok")
+    r2.sampled = True
+    if info2.get("ok") is True and r2.readable is True:
+        ok(f"正文能读到 {len(LONG_TEXT)} 字 → ok=True 且 readable=True（反向，没把好源一起打死）")
+    else:
+        bad(f"正常正文被误判：{info2!r} readable={r2.readable}")
+
+    r3 = BookResult(title=KW, source="noapi", url="http://noapi/1")
+    r3.available = True
+    info3 = NoApiSrc().sample(r3)
+    r3.sample_ok = info3.get("ok")
+    r3.sampled = True
+    if info3.get("ok") is None and r3.readable is True:
+        ok("没实现 fetch_chapter 的单页来源 → ok=None 且按约定算可读（照旧）")
+    else:
+        bad(f"单页来源口子被堵死了：ok={info3.get('ok')!r} readable={r3.readable} —— "
+            f"Gutenberg 这类来源会被误判不可读")
+
+    # -----------------------------------------------------------------
+    section("2. 引擎端到端：空壳源 / 正常源 / 抽异常源")
+    # 压掉扇出等待（与 test_discover_fallback 同法）
+    E.SEARCH_HARD_DEADLINE = 2.0
+    E.SEARCH_SOFT_DEADLINE = 1.0
+    E.SEARCH_MIN_WAIT = 0.2
+    E.SEARCH_GRACE = 0.5
+
+    st: dict = {}
+    res = E.Engine(sources=[EmptyChapterSrc()]).search(
+        KW, probe=True, sample=True, discover=False, stats=st)
+    if st.get("readable") == 0 and res and all(not x.readable for x in res):
+        ok(f"空壳源整轮 可读={st.get('readable')}（不再把空壳算可读）")
+    else:
+        bad(f"空壳源整轮 可读={st.get('readable')} res.readable="
+            f"{[x.readable for x in res]} —— 用户仍会拿到假绿标")
+    fails = st.get("sample_failed") or []
+    if (len(fails) == 1 and fails[0][0] == "silentempty"
+            and "正文抓不到" in (fails[0][1] or "")):
+        ok(f"判假点名 host+原因：{fails[0]}")
+    else:
+        bad(f"sample_failed={fails!r} —— 判假没点名/原因丢了，"
+            f"复盘看不出是哪个站、为什么")
+    if st.get("sample_unverified") == 0:
+        ok("sample_unverified=0（空壳不再混进「无结论」那一格）")
+    else:
+        bad(f"sample_unverified={st.get('sample_unverified')} —— 空壳被记成无结论")
+
+    st2: dict = {}
+    res2 = E.Engine(sources=[GoodTextSrc()]).search(
+        KW, probe=True, sample=True, discover=False, stats=st2)
+    if (st2.get("readable") == 1 and st2.get("sample_ok_n") == 1
+            and not (st2.get("sample_failed") or [])):
+        ok(f"正常源整轮 可读=1 真=1（反向）")
+    else:
+        bad(f"正常源被误伤：readable={st2.get('readable')} "
+            f"sample_ok_n={st2.get('sample_ok_n')} failed={st2.get('sample_failed')}")
+
+    st3: dict = {}
+    res3 = E.Engine(sources=[BoomSampleSrc()]).search(
+        KW, probe=True, sample=True, discover=False, stats=st3)
+    if (st3.get("readable") == 0 and st3.get("sample_ok_n") == 0
+            and len(st3.get("sample_failed") or []) == 1):
+        ok("sample() 抛异常 → 判假点名（不留 ok=None 当可读）")
+    else:
+        bad(f"抽样异常被吞成可读/无结论：readable={st3.get('readable')} "
+            f"failed={st3.get('sample_failed')}")
+
+    # -----------------------------------------------------------------
+    section("3. 预算到点还没跑完 → 标截断、不算可读、之后也不回写")
+    slow = SlowSampleSrc()
+    eng = E.Engine(sources=[slow])
+    r4 = BookResult(title=KW, author="天下霸唱", source="slowsample",
+                    url="http://slowsample/1")
+    r4.available = True
+    t0 = time.time()
+    aborted = eng.verify_samples([r4], budget=0.3)
+    dt = time.time() - t0
+    if dt < 3.0:
+        ok(f"verify_samples 到点就收（{dt:.2f}s，没等挂住的正文）")
+    else:
+        bad(f"verify_samples 拖了 {dt:.1f}s —— 预算没生效")
+    if r4.sampled is False and r4.sample_cut is True and r4.readable is False:
+        ok("被预算截断的候选：sampled=False / sample_cut=True / readable=False")
+    else:
+        bad(f"截断候选 sampled={r4.sampled} cut={r4.sample_cut} "
+            f"readable={r4.readable} —— 没验完的不许算可读")
+    slow.release.set()
+    slow.finished.wait(5)
+    time.sleep(0.15)   # 让后台线程把回过神来的那一步走完
+    if r4.sampled is False and r4.sample_ok is None:
+        ok("截断之后后台线程跑完也不回写（不会翻供成可读）")
+    else:
+        bad(f"截断候选事后被写回：sampled={r4.sampled} sample_ok={r4.sample_ok}")
+
+    # 整轮搜索的账本：可达但被预算砍掉的候选必须落在 `未抽=` 里、不算可读
+    old_budget = E.SAMPLE_BUDGET
+    E.SAMPLE_BUDGET = 0.4
+    slow2 = SlowSampleSrc()
+    st_cut: dict = {}
+    try:
+        E.Engine(sources=[slow2]).search(
+            KW, probe=True, sample=True, discover=False, stats=st_cut)
+    finally:
+        slow2.release.set()
+        slow2.finished.wait(5)
+        E.SAMPLE_BUDGET = old_budget
+    line = E.sample_ledger(st_cut).get("正文", "")
+    if st_cut.get("sample_unsampled", 0) >= 1 and "未抽" in line:
+        ok(f"整轮搜索账本把被砍的候选写出来：{line}")
+    else:
+        bad(f"整轮搜索账本没记被砍的候选：sample_unsampled="
+            f"{st_cut.get('sample_unsampled')!r} 正文={line!r}")
+    if st_cut.get("readable") == 0:
+        ok("被砍的候选不算可读：可读=0")
+    else:
+        bad(f"被砍的候选仍被算成可读：可读={st_cut.get('readable')}")
+
+    # -----------------------------------------------------------------
+    section("4. 账本 `正文=` 的格子：未抽单开一格，不沉默截断")
+    led = E.sample_ledger
+    v = led({"sampled": 2, "sample_ok_n": 2, "sample_failed": [],
+             "sample_unverified": 0, "sample_unsampled": 2})["正文"]
+    if "未抽2" in v and "验2/真2/假0/未验0" in v:
+        ok(f"有截断候选时账本写出来：{v}")
+    else:
+        bad(f"截断候选在账本里看不见：{v!r}")
+
+    v2 = led({"sampled": 2, "sample_ok_n": 1, "sample_failed": [("h.com", "x")],
+              "sample_unverified": 0, "sample_unsampled": 0})["正文"]
+    if "未抽" not in v2:
+        ok(f"没有截断时不打未抽（不制造噪声）：{v2}")
+    else:
+        bad(f"没有截断却打了未抽：{v2!r}")
+
+    v3 = led({"sampled": 0, "sample_ok_n": 0, "sample_failed": [],
+              "sample_unverified": 0, "sample_unsampled": 2})["正文"]
+    if v3 != "-" and "未抽2" in v3:
+        ok(f"全部被截断（sampled=0）不再装成「没跑过 -」：{v3}")
+    else:
+        bad(f"全部被截断时账本写 {v3!r} —— 会被读成「压根没抽样」")
+
+    if led(None) == {"正文": "-"}:
+        ok("没跑抽样（stats=None）仍是 '-'")
+    else:
+        bad(f"sample_ledger(None)={led(None)!r}")
+
+    # 恒等式：可读 <= 真 + 未验；验 = 真 + 假 + 未验
+    full = st  # 空壳源那一轮
+    lhs = full.get("sampled", 0)
+    rhs = (full.get("sample_ok_n", 0) + len(full.get("sample_failed") or [])
+           + full.get("sample_unverified", 0))
+    if lhs == rhs and full.get("readable", 0) <= (
+            full.get("sample_ok_n", 0) + full.get("sample_unverified", 0)):
+        ok(f"账本恒等式成立：验{lhs} = 真+假+未验{rhs}，可读≤真+未验")
+    else:
+        bad(f"账本算术不平：验={lhs} 真+假+未验={rhs} "
+            f"可读={full.get('readable')}")
+
+    print(f"\n结果：通过 {ok_n} · 失败 {bad_n}")
+    return 1 if bad_n else 0
+
+
+if __name__ == "__main__":
+    sys.exit(_run())
