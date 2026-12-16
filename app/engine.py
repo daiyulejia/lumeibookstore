@@ -30,7 +30,7 @@ from .relevance import rank, score as score_result
 from .sources import BUILTIN_SOURCES, DISCOVER_SOURCE
 from .sourcehealth import HEALTH
 from .sources.base import Source, note_for_exception, tidy_content
-from .utils import fast_mode, fetch_text, host_of
+from .utils import cooldown_left, fast_mode, fetch_text, host_of
 
 logger = logging.getLogger("novel.engine")
 
@@ -58,6 +58,36 @@ def book_address_gone(r: "BookResult") -> bool:
         return False
     note = r.note or ""
     return any(m in note for m in _BOOK_GONE_MARKS)
+
+
+def note_unreadable_book(r: "BookResult") -> bool:
+    """正文抽样判假 → 回流来源库的连续失败账（2026-12-16）。
+
+    `book_address_gone()` 只认 404/页面不存在（2026-12-13）。但实测里
+    更常见的死书是**返回 200 的空壳页**：目录能打开、章节页抽不到正文。
+    今天《夜的命名术》的候选 `book.washai.net/book/indexList-…` 就是库
+    里 `ok=2 / fail=None` 的条目 —— `verify.ok 源=web 章=100` 之后抽样
+    `假1(book.washai.net:目录能打开，但正文抓不到)`，库里的失败账纹丝不动。
+    后果与 404 死链相同：`lib_fail_streak` 恒 0 → 联网来源「库里有」就
+    return、搜索引擎一次不问；若它是唯一候选，用户只拿到不可读的一本。
+
+    只认**抽样真的下了结论**（`sample_ok is False`），且域名此刻不在我们
+    自己的限流冷却里（`cooldown_left > 0` 时正文空多半是本地保护，不是书死）。
+    写回一次 → `lib_fail_streak≥1` 即会去问引擎；连续 3 次 → 摘出候选
+    （成功一次清零，见 registry.note_book）。
+    """
+    if r.sample_ok is not False or r.probe_cooled or not (r.url or "").strip():
+        return False
+    if cooldown_left(r.url) > 0:
+        return False
+    from . import registry as _reg
+    if not _reg.known_book(r.url):
+        return False
+    _reg.note_book(r.url, host=host_of(r.url), ok=False)
+    log_event(logger, "book.unreadable", 地址=r.url[:90],
+              书名=(r.title or "")[:30],
+              原因=(r.sample_note or "正文抽样判假")[:60])
+    return True
 
 
 def _log_trip(name: str, seconds: float, why: str) -> None:
@@ -2157,6 +2187,7 @@ class Engine:
                         r.sampled = True
                         r.sample_ok = False
                         r.sample_note = note_for_exception(e)
+                        note_unreadable_book(r)
                     if on_verified:
                         on_verified(r)
                     if r.sample_ok:
@@ -2204,6 +2235,7 @@ class Engine:
             r.sampled = True
             r.sample_ok = False
             r.sample_note = note_for_exception(e)
+            note_unreadable_book(r)
             return r
         if r.sample_cut:
             return r
@@ -2211,6 +2243,7 @@ class Engine:
         r.sample_ok = info.get("ok")
         r.sample_chars = int(info.get("chars") or 0)
         r.sample_note = info.get("note", "") or ""
+        note_unreadable_book(r)
         return r
 
     # ==================================================================

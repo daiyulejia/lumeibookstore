@@ -3346,6 +3346,45 @@ MUTATIONS: list[Mutation] = [
              "                    1 for r in results if r.available and not r.sampled),",
              "                    0),",
              SAMPLE_TEST),
+
+    # ---- 正文抽样判假回流来源库（2026-12-16）--------------------------------
+    # 现场：`book.washai.net` 的库条目 ok=2/fail=None，verify.ok 目录正常，
+    # 抽样 `假1(book.washai.net:目录能打开，但正文抓不到)`，但失败账纹丝不动
+    # → lib_fail_streak 恒 0 → 下一轮「库里有」继续短路联网。
+    Mutation("正文回流", "抽样判假不写回来源库（死书页仍 lib_fail_streak=0）",
+             ENGINE,
+             '    if r.sample_ok is not False or r.probe_cooled or not (r.url or "").strip():',
+             "    if True:",
+             SAMPLE_TEST),
+    Mutation("正文回流", "本地限流冷却里的空正文也记成书死（把我们自己的保护记账）",
+             ENGINE,
+             "    if cooldown_left(r.url) > 0:",
+             "    if False:",
+             SAMPLE_TEST),
+    Mutation("正文回流", "库外临时地址也写进来源库（造幽灵失败记录）",
+             ENGINE,
+             "    if not _reg.known_book(r.url):",
+             "    if False:",
+             SAMPLE_TEST),
+    Mutation("正文回流", "写回时记成功（fail_streak 不涨，下一轮照旧短路）",
+             ENGINE,
+             "    _reg.note_book(r.url, host=host_of(r.url), ok=False)",
+             "    _reg.note_book(r.url, host=host_of(r.url), ok=True)",
+             SAMPLE_TEST),
+    Mutation("正文回流", "抽样正常分支不回流（只有抛异常那条路写）",
+             ENGINE,
+             "        r.sample_note = info.get(\"note\", \"\") or \"\"\n"
+             "        note_unreadable_book(r)\n        return r",
+             "        r.sample_note = info.get(\"note\", \"\") or \"\"\n"
+             "        return r",
+             SAMPLE_TEST),
+    Mutation("正文回流", "抽样抛异常分支不回流",
+             ENGINE,
+             "            r.sample_note = note_for_exception(e)\n"
+             "            note_unreadable_book(r)\n            return r",
+             "            r.sample_note = note_for_exception(e)\n"
+             "            return r",
+             SAMPLE_TEST),
 ]
 
 

@@ -37,7 +37,9 @@
 """
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -45,7 +47,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+# 来源库一定要隔离在临时目录：本节会写 book.unreadable 的失败账，
+# 不隔离就会污染真实 cache/registry.json（与 test_discover_async 同法）。
+os.environ["NOVEL_REGISTRY"] = str(
+    Path(tempfile.mkdtemp(prefix="nd-sample-truth-")) / "registry.json")
+
 from app import engine as E                              # noqa: E402
+from app import registry as R                            # noqa: E402
+from app import utils as U                               # noqa: E402
 from app.models import Book, BookResult, Chapter         # noqa: E402
 from app.sources.base import Source                      # noqa: E402
 
@@ -329,6 +338,100 @@ def _run() -> int:
     else:
         bad(f"账本算术不平：验={lhs} 真+假+未验={rhs} "
             f"可读={full.get('readable')}")
+
+    # -----------------------------------------------------------------
+    section("5. 正文抽样判假 → 回流来源库失败账（2026-12-16）")
+    # 现场：`book.washai.net` 的条目在库里 ok=2/fail=None，本轮 verify.ok
+    # 目录章=100，抽样判假（目录能开、正文抓不到），库里却纹丝不动 →
+    # 下一轮仍 `lib_fail_streak=0`，"库里有"继续把搜索引擎挡掉。
+    reg_url = "https://book.washai.net/book/indexList-1262260513468563744.html"
+    R.note_book(reg_url, title="假书", host="book.washai.net", chapters=100,
+                ok=True)
+    b0 = R.known_book(reg_url)
+    if int(b0.get("fail", 0) or 0) == 0 and int(b0.get("fail_streak", 0) or 0) == 0:
+        ok("种子：库条目 ok=1 / fail_streak=0（健康的假书页）")
+    else:
+        bad(f"种子失败：{b0!r}")
+
+    eng5 = E.Engine(sources=[EmptyChapterSrc()])
+    r5 = BookResult(title="假书", source="silentempty", url=reg_url)
+    r5.available = True
+    eng5._sample_one(r5)
+    b1 = R.known_book(reg_url)
+    if (r5.sample_ok is False and int(b1.get("fail_streak", 0) or 0) == 1
+            and int(b1.get("fail", 0) or 0) == 1):
+        ok(f"抽样判假写回：fail_streak=1 / fail=1（{r5.sample_note[:16]}…）")
+    else:
+        bad(f"抽样判假没写回：sample_ok={r5.sample_ok} 库={b1!r}")
+
+    from app import discovery as D
+    from app.sources import web as W
+    hit = D.from_registry("假书")
+    if hit and int(hit[0].lib_fail_streak or 0) == 1:
+        ok("from_registry 带出 lib_fail_streak=1（下一轮不再短路联网）")
+    else:
+        bad(f"from_registry 未带出失败次数：{[getattr(x, 'lib_fail_streak', None) for x in hit]}")
+
+    called: list = []
+    old_discover = D.discover
+    try:
+        D.discover = lambda *a, **k: (called.append(1) or [])
+        W.DiscoveredSource().search("假书")
+    finally:
+        D.discover = old_discover
+    if called:
+        ok("库命中但曾失败 → 仍出去问引擎（不是命中即 return）")
+    else:
+        bad("库命中后直接 return：引擎一次没问，死书永远占唯一候选")
+
+    # 抽样抛异常的那条路也要回流（不是只有 normal 分支）
+    boom_url = "https://book.washai.net/book/boom.html"
+    R.note_book(boom_url, title="异常书", host="book.washai.net", chapters=3, ok=True)
+    r5b = BookResult(title="异常书", source="boomsample", url=boom_url)
+    r5b.available = True
+    E.Engine(sources=[BoomSampleSrc()])._sample_one(r5b)
+    b1b = R.known_book(boom_url)
+    if (r5b.sample_ok is False and int(b1b.get("fail_streak", 0) or 0) == 1):
+        ok("sample() 抛异常判假也写回失败账")
+    else:
+        bad(f"异常分支没写回：sample_ok={r5b.sample_ok} 库={b1b!r}")
+
+    # 反向 1：正文能读 → 不许记失败
+    good_url = "https://book.washai.net/book/good.html"
+    R.note_book(good_url, title="好书", host="book.washai.net", chapters=3, ok=True)
+    eng5b = E.Engine(sources=[GoodTextSrc()])
+    r6 = BookResult(title="好书", source="goodtext", url=good_url)
+    r6.available = True
+    eng5b._sample_one(r6)
+    b2 = R.known_book(good_url)
+    if b2 and int(b2.get("fail", 0) or 0) == 0 and not b2.get("fail_streak"):
+        ok("反向：正文正常的库条目不被记失败（不误杀好源）")
+    else:
+        bad(f"正常正文被记了失败账：{b2!r}")
+
+    # 反向 2：不在库里的临时候选 → 不凭空造一条失败记录
+    ghost = "https://ghost.example.com/book/1/"
+    r7 = BookResult(title="幽灵", source="silentempty", url=ghost)
+    r7.available = True
+    E.Engine(sources=[EmptyChapterSrc()])._sample_one(r7)
+    if R.known_book(ghost) == {} and r7.sample_ok is False:
+        ok("反向：库外候选只判假、不往库里造幽灵失败记录")
+    else:
+        bad(f"库外候选被写进库：{R.known_book(ghost)!r} sample_ok={r7.sample_ok}")
+
+    # 反向 3：域名正在我们自己的限流冷却里 → 空正文可能是本地保护，不记失败
+    cool_url = "https://cool.test/book/1/"
+    R.note_book(cool_url, title="冷却书", host="cool.test", chapters=3, ok=True)
+    U.mark_blocked(cool_url, 60, why="测试冷却")
+    r8 = BookResult(title="冷却书", source="silentempty", url=cool_url)
+    r8.available = True
+    E.Engine(sources=[EmptyChapterSrc()])._sample_one(r8)
+    b3 = R.known_book(cool_url)
+    if int(b3.get("fail", 0) or 0) == 0 and int(b3.get("fail_streak", 0) or 0) == 0:
+        ok("反向：本地冷却期间的抽样假不回流失败账（不把自己的保护记成站死）")
+    else:
+        bad(f"本地冷却被记成书死：{b3!r}")
+    U.cooldown_clear()
 
     print(f"\n结果：通过 {ok_n} · 失败 {bad_n}")
     return 1 if bad_n else 0
