@@ -172,6 +172,11 @@
   「章节页空串」都回 `ok=None`，`readable` 又认 None=可读；`_sample_one` 在调 sample 前写死
   `sampled=True`，预算到点没跑完也落进 None。判真假要问：**这个 None 是谁的口子？**
   状态标记要等结果回来再写；截断要单开 `未抽=` 并点名。
+- **失败回流只认 404 = 200 空壳书永远健康**（12-16）：`book_address_gone()` 只认
+  「页面不存在/404」，而 `sample_ok=False`（目录能开、正文抓不到）从不写回
+  `registry.note_book(ok=False)` → `lib_fail_streak` 恒 0 → 命中即 return 不联网。
+  凡「把候选判死」的判据，问：**这个信号的所有形态（404/空壳/正文假）都进同一笔失败账了吗？
+  本地限流冷却排除没有？** 写回用 `note_unreadable_book()`。
 
 ## 七、工具与环境的坑
 - **开工先 `git status`**（11-13 工作区躺着没还原的突变注入，在脏树上 ship = 拿坏代码上线）。

@@ -778,3 +778,42 @@
 - 残留（量过）：失败账只认 404；库里最老 8 条 7/8 还活着 → 「按 last_ok 年龄升级」不划算，未做。
 - 日报 `docs/search-review/2026-12-14.md`。欠账：① 实例 33 天不可达（恢复后核 md5 补 ship，
   按 `联网核=库命中=` 验收）；② 200 笑脸页死链不会触发升级；③ `_shape_dead` 仍要 `hit==0`。
+
+## 2026-12-15（第四十三跑）
+- 线上**第 34 天不可达**（22/80/443/8000 全 timeout、ICMP 3/3 丢、ssh 22 超时）
+  → 写「没有数据可判」；本地 `search.start` 0 次 → known-missing 不新增。
+- 14 本探针（8123 当前代码）：命中/可读 14/14；137 行账本恒等式审计 0 不符。
+- 主线：**正文抽样判据三分法**。wyshu《鬼吹灯》472 章每页 `<article>` 空壳、`fetch_chapter`
+  吞成 `""` → 基类 `sample()` 当成「无单章接口」回 `ok=None` → `readable` 把「抽过但无结论」
+  当可读；且 `_sample_one` 在调 sample 前写死 `sampled=True`，预算到点没跑完也落进 None。
+  现场 `可读=4 正文=验4/真2/假0/未验2` +「抽样超预算」。修：基类对「覆写了 fetch_chapter
+  却返回空串」判 `ok=False` 并点名（仅未覆写者保留 None）；`sampled` 收结果后再写、
+  异常判 False、`sample_cut` 截断不回写；账本单开 `/未抽=N`，收手点名未验完的书。
+- 举一反三：启用源走基类 sample 且覆写 fetch_chapter 的共 5 个（wyshu/kunnu8/xbqg5200/
+  wikisource/www_xbiquge_info）；gutenberg 保留 None 口子；registry/web 自带 sample 不受影响。
+- 反证 mutate「抽样判据」6/6 全抓、「重复探」重锚 2 条 6/6；test_sample_truth 19 项进 STATIC。
+- ship 39m13s 静态 54 + 真机 19 全绿，**[3/4] ssh 22 超时 → 未部署**（线上仍 `6adaf5a`）；
+  `dc41e24` 已 push。端到端：鬼吹灯 `可读=3 真3/假1(wyshu)/未抽1`。
+- 日报 `docs/search-review/2026-12-15.md`。欠账：① 实例 34 天不可达（恢复后核 md5 补 ship，
+  按 `未抽=`/`假=…wyshu…` 验收）；② 200 空壳页不涨 `fail_streak`；③ `_shape_dead` 仍要 `hit==0`；
+  ④ 百度反爬/第二问相关性/`is_healthy` 终身比值/~300 非小说站；⑤ kunnu8 并发下 5/14 未回待定性。
+
+## 2026-12-16（第四十四跑）
+- 线上**第 35 天不可达**（22/80/443/8000 全 timeout、ICMP 3/3 丢、curl 000）
+  → 写「没有数据可判」；本地 `search.start` 0 次 → known-missing 不新增。
+- 8123 当前代码探针 19 本（14 标准 + 鬼吹灯/红楼梦/平凡的世界/活着/三重门）
+  **可读 19/19**；无真实用户新案例。
+- 主线：**正文抽样判假不回流来源库**。今日《夜的命名术》`正文=验4/真3/假1(book.washai.net)`，
+  而 registry 条目 `book.washai.net/book/indexList-1262260513468563744.html` 仍 `ok=2/fail=None`
+  （12-13 回流只认 404）→ `lib_fail_streak=0` → 库命中即 return、引擎一次不问。
+  修：`engine.note_unreadable_book(r)`（sample_ok is False、非本地冷却/非 probe_cooled、
+  库里已有地址 → note_book(ok=False)+`book.unreadable`）；`_sample_one` 正常/异常 +
+  `verify_samples` 异常三处接入；EVENTS 登记 `book.unreadable`；
+  `test_sample_truth` 第 5 组 8 项（27/27）、mutate 新组「正文回流」6/6 全抓。
+- 真实网络隔离库实测：ok=1/fail=None → fail=1/fail_streak=1。
+- ship 第 1 趟 27m02s 被 `test_events_registry` 拦（漏登 `book.unreadable`）→ `0650f77`；
+  第 2 趟 39m17s 静态全绿 + 真机 19 + 反证全绿，**[3/4] ssh 22 超时 → 未部署**
+  （线上仍 `6adaf5a`）。`1c025e4` + `0650f77` 已推送。
+- 日报 `docs/search-review/2026-12-16.md`。欠账：① 实例 35 天不可达（恢复后核 md5 再补 ship，
+  按 `book.unreadable`/库 `fail_streak` 验收）；② `_shape_dead` 仍要 `hit==0`；
+  ③ kunnu8 并发 5~6/19 未回待定性；④ 百度反爬/第二问相关性/`is_healthy` 终身比值/~300 非小说站。
