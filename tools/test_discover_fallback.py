@@ -838,6 +838,133 @@ def _run() -> int:
             bad(f"web_skip_label(need={need},ran={ran},hung={hung},gave={gave})="
                 f"{got!r}，应为 {want!r} —— {why}")
 
+    # --------------------------------------------------------------
+    section("13. 并行联网兜底的产出/等待必须受预算约束（2026-12-17）")
+    # 线上两例（同一母题：预取线程不受 22s 总预算约束）：
+    #   ①《素食者》联网 1.5s 就交回 1 条候选，主循环却只看本地 `streamed`
+    #     → 照样等到本地硬上限 20s → 探测/抽样全被跳过 → `可读=0 未抽1
+    #     耗时ms=22018`（重跑 4.6s 可读、42 章）。
+    #   ②《同桌是个体育生》（12-16）本地 4.0s 早收手有结果，却 join 联网
+    #     线程到 13s → 抽样预算被吃光 → `未抽1 耗时ms=22016`。
+    _preempt13 = getattr(E, "SEARCH_WEB_PREEMPT", 1.5)
+    _hard13 = getattr(E, "SEARCH_HARD_DEADLINE", 20.0)
+    _soft13 = getattr(E, "SEARCH_SOFT_DEADLINE", 6.0)
+    _minw13 = getattr(E, "SEARCH_MIN_WAIT", 1.5)
+    _grace13 = getattr(E, "SEARCH_GRACE", 3.5)
+    E.SEARCH_WEB_PREEMPT = 0.05
+    E.SEARCH_HARD_DEADLINE = 4.0
+    E.SEARCH_SOFT_DEADLINE = 0.8
+    E.SEARCH_MIN_WAIT = 0.2
+    E.SEARCH_GRACE = 0.2
+
+    class FakeWebDelay13(FakeWeb):
+        """延迟一会儿再交回候选的联网源 —— 必须真的走轮询才能及时发现。"""
+        def __init__(self, delay):
+            super().__init__()
+            self.delay = delay
+
+        def search(self, kw):
+            time.sleep(self.delay)
+            return super().search(kw)
+
+    class HangSrc13(HangSrc):
+        """新名字的挂起源：前面的 hang/hang8 已经被熔断器拉黑了。"""
+        name = "hang13"
+
+    # —— 13A：联网先交回候选 → 不能等本地挂源到硬上限 ——
+    web15 = FakeWebDelay13(0.35)
+    st22: dict = {}
+    t0 = time.time()
+    try:
+        res22 = run_case([HangSrc13(), web15], discover=True, stats=st22,
+                         probe=False, sample=False)
+    finally:
+        HangSrc.release()
+    dt22 = time.time() - t0
+
+    if any(r.source == E.DISCOVER_SOURCE for r in res22):
+        ok("联网候选进了最终结果")
+    else:
+        bad(f"联网候选没进结果（{len(res22)} 条）—— 构造失败")
+    if dt22 < 2.2:
+        ok(f"联网已交回候选 → 按软截止收手（{dt22:.2f}s < 硬上限 4.0s）")
+    else:
+        bad(f"联网早已交回候选，却等了 {dt22:.2f}s（硬上限 4.0s）—— "
+            f"仍在陪本地挂源等满，总预算会被吃光、探测/抽样全被跳过")
+    if st22.get("hit_deadline") is False:
+        ok("hit_deadline=False（按软截止收手，不是本地撞满硬上限）")
+    else:
+        bad(f"hit_deadline={st22.get('hit_deadline')!r} —— 把「已有联网结果」"
+            f"记成了本地硬等到底，会给还在跑的源记失败")
+    if (st22.get("sources_failed") == 0
+            and "hang13" in (st22.get("unreturned_sources") or [])):
+        ok("未回的 hang13 如实记「未回」，但没记成「挂」（没喂熔断器）")
+    else:
+        bad(f"failed={st22.get('sources_failed')} "
+            f"unret={st22.get('unreturned_sources')} —— "
+            f"按软截止收手不该给慢源记失败")
+    if st22.get("web_skip") == "preempt":
+        ok("联网账仍是 preempt（交回了候选）")
+    else:
+        bad(f"web_skip={st22.get('web_skip')!r} —— 应为 preempt")
+
+    # —— 13B：本地已有结果、联网线程很慢 → 不能等它把总预算吃穿 ——
+    class SlowGood13:
+        """晚一点才交话、但一交就是确切命中的本地源（《同桌》时序）。"""
+        name = "slowgood13"
+        display = "慢好源"
+        priority = 3
+        lazy = False
+        enabled = True
+
+        def set_log(self, cb):
+            pass
+
+        def search(self, kw):
+            time.sleep(0.35)
+            return [BookResult(title=KW, author="桑沃", source=self.name,
+                               url="http://slowgood13/1")]
+
+    class EmptySrc13:
+        name = "empty13"
+        display = "空源13"
+        priority = 2
+        lazy = False
+        enabled = True
+
+        def set_log(self, cb):
+            pass
+
+        def search(self, kw):
+            return []
+
+    web16 = FakeWebDelay13(4.0)
+    st23: dict = {}
+    t0 = time.time()
+    res23 = run_case([SlowGood13(), EmptySrc13(), web16], discover=True,
+                     stats=st23, probe=False, sample=False)
+    dt23 = time.time() - t0
+
+    if any(r.source == "slowgood13" for r in res23):
+        ok("本地晚到结果仍在最终结果里")
+    else:
+        bad(f"本地结果丢了（{len(res23)} 条）—— 构造失败")
+    if dt23 < 2.5:
+        ok(f"本地已有结果 → 不等慢联网线程（{dt23:.2f}s，远小于它会睡的 4.0s）")
+    else:
+        bad(f"本地早就有结果了，还陪着联网线程等了 {dt23:.2f}s —— "
+            f"探测/抽样预算会被吃穿（《同桌是个体育生》22s 的原样）")
+    if st23.get("web_skip") == "preempt_hang":
+        ok("没等到联网线程 → web_skip=preempt_hang（与「跑完交回」分开）")
+    else:
+        bad(f"web_skip={st23.get('web_skip')!r} —— 应为 preempt_hang")
+
+    E.SEARCH_WEB_PREEMPT = _preempt13
+    E.SEARCH_HARD_DEADLINE = _hard13
+    E.SEARCH_SOFT_DEADLINE = _soft13
+    E.SEARCH_MIN_WAIT = _minw13
+    E.SEARCH_GRACE = _grace13
+
     print("\n" + "=" * 62)
     print(f"通过 {ok_n} · 失败 {bad_n}")
     if bad_n:

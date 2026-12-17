@@ -1378,6 +1378,37 @@ MUTATIONS: list[Mutation] = [
              "        if False:",
              FALLBACK_TEST),
 
+    # ------- 并行联网兜底也要守总预算（2026-12-17） -------
+    # 《素食者》联网 1.5s 就交回候选，主循环只看本地 streamed → 等到硬上限
+    # 20s → 探测/抽样预算被吃光 → `可达=1 可读=0 未抽1 耗时ms=22018`。
+    # 《同桌是个体育生》(12-16) 本地早有结果，却 join 联网线程到 13s。
+    Mutation("兜底预算", "联网交回候选不算「有结果」→ 仍等本地硬上限 20s",
+             ENGINE,
+             "                ceiling = (SEARCH_SOFT_DEADLINE\n"
+             "                           if (streamed or _web_n) else SEARCH_HARD_DEADLINE)",
+             "                ceiling = SEARCH_SOFT_DEADLINE if streamed else SEARCH_HARD_DEADLINE",
+             FALLBACK_TEST),
+    Mutation("兜底预算", "主循环不轮询预取线程 → 联网交回了也没人知道（仍等到硬上限）",
+             ENGINE,
+             "                if web_thread is not None and not _web_n and web_thread.is_alive():\n"
+             "                    wait = min(wait, 0.2)",
+             "                if False:\n"
+             "                    wait = min(wait, 0.2)",
+             FALLBACK_TEST),
+    Mutation("兜底预算", "按软截止收手也记 hit_deadline → 给还在跑的慢源记失败",
+             ENGINE,
+             "                    if _web_n and not streamed:\n"
+             "                        logger.info(",
+             "                    if False:\n"
+             "                        logger.info(",
+             FALLBACK_TEST),
+    Mutation("兜底预算", "本地已有结果仍无限等联网线程（总预算被它吃穿）",
+             ENGINE,
+             "                grace = max(0.0, SEARCH_SOFT_DEADLINE - (time.time() - t_search))\n"
+             "                web_thread.join(timeout=grace)",
+             "                web_thread.join(timeout=SEARCH_HARD_DEADLINE + 5)",
+             FALLBACK_TEST),
+
     # ------- 召回：收手判据不许被噪声骗（2026-10-24） -------
     # 线上真机复现：搜《兄弟》扇出 1.76s 收手、候选 4 条全是「嘿兄弟/兄弟盟」，
     # 而 kunnu8 恰好在 1.76s 带着正主《兄弟》回来 —— 被弃。

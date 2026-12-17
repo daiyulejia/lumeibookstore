@@ -824,6 +824,18 @@ class Engine:
         web_box: dict[str, list[BookResult]] = {"items": []}
         web_box_lock = threading.Lock()
 
+        def _web_got() -> int:
+            """并行联网兜底**已经交回**几条候选（线程跑完才有值）。
+
+            为什么主循环要读它（2026-12-17《素食者》）：原来「有没有结果」
+            只看本地的 `streamed`，联网线程在 1.5s 就交回了候选却不算数 →
+            主循环照样等到本地硬上限 20s → 总预算 22s 被耗光 → 探测/抽样
+            全跳过 → `候选=1 可达=1 可读=0 未抽1 耗时ms=22018`（重跑 4.6s 可读）。
+            它已经是一份能交给用户的结果，必须让收手判断看得见。
+            """
+            with web_box_lock:
+                return len(web_box["items"])
+
         def _run(src: Source):
             try:
                 src.set_log(on_progress)
@@ -1101,7 +1113,12 @@ class Engine:
                 # = 返回空，比慢更糟。
                 # ⚠ 判据是 streamed（真推给前端过）而不是 len(raw) —— raw 可能
                 #   全是噪声，那种情况下用户看到的还是空，不能算「有结果」。
-                ceiling = SEARCH_SOFT_DEADLINE if streamed else SEARCH_HARD_DEADLINE
+                # ⚠ 并行联网兜底**已交回候选**也算「有结果」（2026-12-17）：
+                #   它是一份已经能交出去的结果（`_discover` 自己核过书页），
+                #   不该再陪着本地挂源等到硬上限 20s 把总预算吃光。
+                _web_n = _web_got() if web_thread is not None else 0
+                ceiling = (SEARCH_SOFT_DEADLINE
+                           if (streamed or _web_n) else SEARCH_HARD_DEADLINE)
                 # ⚠ 还没到 SEARCH_MIN_WAIT 时，最多只等到那个点就得醒来重判一次。
                 #   不这么写的话，一旦「已完成的源」在 1.5s 前就被消费完，
                 #   这一轮会**一直阻塞到下一个源回来**（或撞满 ceiling）——
@@ -1113,6 +1130,13 @@ class Engine:
                 #   (ceiling - SEARCH_MIN_WAIT) ≈ 4.5s。
                 wake = min(ceiling, SEARCH_MIN_WAIT) if elapsed < SEARCH_MIN_WAIT else ceiling
                 wait = max(0.05, wake - elapsed)
+                # 并行联网兜底在**另一个线程**里跑：它交回候选那一刻没有事件
+                # 唤醒主循环（web_box 只是个带锁的 dict）。不轮询的话，最后
+                # 一个本地源答完后这里会一直阻塞到硬上限 20s（2026-12-17
+                # 《素食者》：联网 1.5s 就拿到候选，却干等到 20s）。
+                # 0.2s 一次足够细，且只在预取线程还活着、还没交回东西时轮询。
+                if web_thread is not None and not _web_n and web_thread.is_alive():
+                    wait = min(wait, 0.2)
                 # ⚠⚠ 这里必须**逐个取**，不能 `list(as_completed(...))`。
                 # 踩过大坑：`list(as_completed(pending, timeout=wait))` 不是
                 # 「回一个处理一个」，它会**阻塞到所有 fut 都完成或超时**，
@@ -1150,6 +1174,16 @@ class Engine:
                     #   ② 真的等满了本轮 ceiling —— 这才叫"我们尽力了"。
                     if time.time() - t_search < ceiling - 0.02:
                         continue
+                    # 这一轮的「有结果」是并行联网兜底交回来的（本地还没推
+                    # 任何一条）→ 按软截止收手，**不是**本地撞满硬上限：
+                    # 不能把还在跑的慢源记失败（hit_deadline 保持 False）。
+                    if _web_n and not streamed:
+                        logger.info(
+                            "搜索收手（并行联网兜底已交回 %d 条候选，按软截止 %.1fs 收手）："
+                            "已返回 %d/%d 个源、放弃 %d 个还没回来的慢源（%s）",
+                            _web_n, time.time() - t_search, done_count, total,
+                            len(pending), ", ".join(_pend_names()) or "-")
+                        break
                     # ---- ② 的语义 ----
                     # 这一条 break 有**语义**：它意味着「我们尽力等了，还是没等到」。
                     #   下面的联网兜底就是靠它判断的，所以必须显式记下来 ——
@@ -1295,7 +1329,21 @@ class Engine:
         web_ran = False
         web_hung = False
         if web_thread is not None:
-            web_thread.join(timeout=SEARCH_HARD_DEADLINE + 5)
+            if streamed > 0:
+                # 本地已经有结果了（晚于预取起跑、但已推给前端）：联网那路
+                # 只是**补充**，它跑多久不该把总预算吃穿。最多等到软截止。
+                # 2026-12-16《同桌是个体育生》：本地 4.0s 早收手（已推 3 条），
+                # 却 join 到 13s 等联网线程 → 抽样预算被吃光 → `未抽1 可读=2
+                # 耗时ms=22016`。它已经不是救命的唯一一路了。
+                grace = max(0.0, SEARCH_SOFT_DEADLINE - (time.time() - t_search))
+                web_thread.join(timeout=grace)
+            else:
+                # 本地一条都没拿到，联网是唯一出路：可以等到总预算里给
+                # 探测/抽样留的那份之前，但**不能突破总预算**（原来等
+                # HARD+5=25s，比 22s 契约还长）。
+                rem = max(0.0, SEARCH_TOTAL_BUDGET - (time.time() - t_start)
+                          - SAMPLE_RESERVE)
+                web_thread.join(timeout=rem)
             with web_box_lock:
                 web_extra = list(web_box["items"])
             web_gave = len(web_extra)
