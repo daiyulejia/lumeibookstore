@@ -1239,8 +1239,8 @@ MUTATIONS: list[Mutation] = [
              "                    try:\n"
              "                        r = fut.result()\n"
              "                    except Exception as e:  # noqa: BLE001\n"
-             "                        # 抽样线程自己炸了 = 没拿到正面证据 → 判假，不能留 ok=None\n"
-             "                        # （ok=None 在 readable 里是「来源无单章接口」的通行证）。",
+             "                        # 抽样线程自己炸了：瞬时/我方原因 → 无结论（不算可读、\n"
+             "                        # 不回流失败账）；其余才判假。",
              "                    waiting, timeout=left,\n"
              "                    return_when=FIRST_COMPLETED)\n"
              "                hit_enough = False\n"
@@ -1248,8 +1248,8 @@ MUTATIONS: list[Mutation] = [
              "                    try:\n"
              "                        r = fut.result()\n"
              "                    except Exception as e:  # noqa: BLE001\n"
-             "                        # 抽样线程自己炸了 = 没拿到正面证据 → 判假，不能留 ok=None\n"
-             "                        # （ok=None 在 readable 里是「来源无单章接口」的通行证）。",
+             "                        # 抽样线程自己炸了：瞬时/我方原因 → 无结论（不算可读、\n"
+             "                        # 不回流失败账）；其余才判假。",
              BUDGET_TEST),
 
     # ------- 目录识别：slug 章节 id / 散文集目录（2026-10-31） -------
@@ -2908,10 +2908,10 @@ MUTATIONS: list[Mutation] = [
     # ---------------- 站点记账 / 试用复活（2026-11-17） ----------------
     # ⚠ 这一组的靶点**必须落在行为行上**，不能落常量：`site_fault_why` 的判据
     #   是一次函数调用，改常量（比如 PROBATION_MAX）测不出"冷却有没有被认出来"。
-    Mutation("站点记账", "判据不认自限流（6 个入口又把我们的保护记成站挂了）",
+    Mutation("站点记账", "判据不认自限流/我方墙钟（6 个入口又把我们的保护记成站挂了）",
              REGISTRY,
-             "    if is_local_cooldown(exc):\n        return None",
-             "    if False:\n        return None",
+             "    if is_local_cooldown(exc) or isinstance(exc, BudgetSpent):",
+             "    if False:",
              SITE_FAULT_TEST),
     Mutation("站点记账", "记账那条把 None 也当成失败（冷却仍然涨 fail）",
              REGISTRY,
@@ -3411,10 +3411,75 @@ MUTATIONS: list[Mutation] = [
              SAMPLE_TEST),
     Mutation("正文回流", "抽样抛异常分支不回流",
              ENGINE,
+             "            r.sample_ok = info.get(\"ok\")\n"
+             "            if r.sample_ok is None:\n"
+             "                r.sample_inconclusive = True\n"
              "            r.sample_note = note_for_exception(e)\n"
-             "            note_unreadable_book(r)\n            return r",
+             "            note_unreadable_book(r)\n"
+             "            return r",
+             "            r.sample_ok = info.get(\"ok\")\n"
+             "            if r.sample_ok is None:\n"
+             "                r.sample_inconclusive = True\n"
              "            r.sample_note = note_for_exception(e)\n"
              "            return r",
+             SAMPLE_TEST),
+
+    # ---- 正文抽样墙钟 + 超时≠判假（2026-12-18）-----------------------------
+    # 现场：fast_mode 单请求 timeout=12s（还带重试）> SAMPLE_BUDGET=10s，
+    # 一个慢候选吃穿整段 → 其它候选标「未抽」；而超时抛异常被包成 ok=False，
+    # 既写回来源库失败账、又在 `正文=` 里报成「假」。
+    Mutation("抽样墙钟", "fetch_text 不夹剩余墙钟（单请求仍按 12s 等）",
+             UTILS,
+             "            timeout = remain if timeout is None else min(timeout, remain)",
+             "            timeout = base_timeout",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "wall_deadline 不生效（线程局部仍写 None）",
+             UTILS,
+             "    _local.deadline = deadline\n",
+             "    _local.deadline = None\n",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "BudgetSpent 被记成站点故障（我们自己收手算对方挂了）",
+             ROOT / "app" / "registry.py",
+             "    if is_local_cooldown(exc) or isinstance(exc, BudgetSpent):",
+             "    if is_local_cooldown(exc):",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "瞬时抓取异常一律判假（超时/连接断也被当内容假）",
+             BASE,
+             "    if sample_error_inconclusive(e):\n"
+             "        return {\"ok\": None, \"chars\": 0, \"note\": note,\n"
+             "                \"inconclusive\": True, \"ms\": _ms(t0)}",
+             "    if False:\n"
+             "        return {\"ok\": None, \"chars\": 0, \"note\": note,\n"
+             "                \"inconclusive\": True, \"ms\": _ms(t0)}",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "_sample_one 不认墙钟（仍用 12s 默认超时）",
+             ENGINE,
+             "            with wall_deadline(book_deadline), fast_mode(\n"
+             "                    retries=0, timeout=max(0.05, left)):",
+             "            with fast_mode():",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "单本抽样不夹上限（一个慢候选吃满整段 10s）",
+             ENGINE,
+             "        book_deadline = min(deadline, time.time() + SAMPLE_BOOK_TIMEOUT)",
+             "        book_deadline = deadline",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "无结论候选不标 inconclusive（readable 又当可读）",
+             ENGINE,
+             "        if r.sample_ok is None and info.get(\"inconclusive\"):\n"
+             "            r.sample_inconclusive = True",
+             "        if False:\n"
+             "            r.sample_inconclusive = True",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "readable 不认 inconclusive（无结论被算成可读）",
+             ROOT / "app" / "models.py",
+             "        if self.sample_inconclusive:\n"
+             "            return False\n",
+             "",
+             SAMPLE_TEST),
+    Mutation("抽样墙钟", "账本不打「无结论=N（host:原因）」",
+             ENGINE,
+             '        s += f"/无结论{len(inconc)}({ih}{it})"',
+             '        s += ""',
              SAMPLE_TEST),
 ]
 

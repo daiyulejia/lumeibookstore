@@ -14,7 +14,7 @@ from typing import Optional
 import httpx
 
 from .security import BlockedURL
-from .errors import LocalCooldown
+from .errors import BudgetSpent, LocalCooldown
 
 logger = logging.getLogger("novel.utils")
 
@@ -349,7 +349,7 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
     """
     if retries is None:
         retries = current_retries()
-    timeout = current_timeout()
+    base_timeout = current_timeout()
 
     last_err: Optional[Exception] = None
     # 本请求是否已经因为证书问题降级过一次（见 _cert_error / _TLS_STRICT）
@@ -370,6 +370,18 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
             # （我们主动不再撞），不是"站挂了"。引擎按类型分开处置
             # （跳过 / 不喂熔断器），见 `errors.LocalCooldown` 那段注释。
             raise LocalCooldown(left, host_of(url))
+        # 阶段墙钟（2026-12-18）：单个请求的 timeout 是**按次**算的，不是整段
+        # 预算。抽样段只有 10 秒，而 fast_mode 的默认 timeout 是 12 秒（还带
+        # 重试）—— 一个慢候选能直接把整段吃穿，剩下的候选全成「未抽」，用户
+        # 白等满 10 秒。这里把每次请求的超时夹到剩余预算内，到点立刻抛
+        # `BudgetSpent`（无结论，不是判假）。
+        deadline = current_deadline()
+        timeout = base_timeout
+        if deadline is not None:
+            remain = deadline - time.time()
+            if remain <= 0:
+                raise BudgetSpent(f"阶段墙钟已用尽（{url}）")
+            timeout = remain if timeout is None else min(timeout, remain)
         try:
             _throttle(url)
             kwargs: dict = {"timeout": timeout} if timeout is not None else {}
@@ -389,6 +401,8 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
             raise RuntimeError(f"HTTP {code}")
         except _FatalHTTP:
             raise
+        except BudgetSpent:
+            raise
         except _CONNECT_DEAD as e:
             # 连 TCP 都建不起来 → 大概率被封 IP，记一笔冷却，**立刻停手**。
             #
@@ -406,7 +420,10 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
             last_err = e
             if attempt >= min(retries, 1):
                 break
-            time.sleep(0.5 + random.uniform(0, 0.3))
+            wait = 0.5 + random.uniform(0, 0.3)
+            if deadline is not None:
+                wait = min(wait, max(0.0, deadline - time.time()))
+            time.sleep(wait)
         except Exception as e:  # noqa: BLE001
             last_err = e
             # —— 证书问题：降级一次（不校验）重试，并留痕 ——
@@ -419,7 +436,10 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
                 )
                 continue    # 不消耗重试次数，直接换 client 再试
             if attempt < retries:
-                time.sleep(0.8 * (2 ** attempt) + random.uniform(0, 0.5))
+                wait = 0.8 * (2 ** attempt) + random.uniform(0, 0.5)
+                if deadline is not None:
+                    wait = min(wait, max(0.0, deadline - time.time()))
+                time.sleep(wait)
         attempt += 1
 
     raise RuntimeError(f"抓取失败: {url} ({last_err})") from last_err
@@ -476,6 +496,36 @@ def current_retries() -> int:
 
 def current_timeout():
     return getattr(_local, "timeout", None)
+
+
+def current_deadline() -> Optional[float]:
+    """当前线程的阶段墙钟截止时间（绝对时间戳）。None = 没设。
+
+    为什么要有（2026-12-18）：`fast_mode(timeout=…)` 只管**单次请求**，
+    而抽样这类阶段自己的预算（`SAMPLE_BUDGET=10s`）是整段墙钟 ——
+    多页目录 + 章节页可以串行发好几枪，每枪 12s，预算形同虚设。
+    """
+    return getattr(_local, "deadline", None)
+
+
+def deadline_passed() -> bool:
+    """墙钟预算是不是已经到点（没设墙钟 → False）。"""
+    dl = getattr(_local, "deadline", None)
+    return dl is not None and time.time() >= dl
+
+
+@contextmanager
+def wall_deadline(deadline: Optional[float]):
+    """在一个阶段（抽样/探测）里声明整段墙钟截止时间。
+
+    线程局部，和 `fast_mode` 同法；出栈恢复原值（可嵌套）。
+    """
+    prev = getattr(_local, "deadline", None)
+    _local.deadline = deadline
+    try:
+        yield
+    finally:
+        _local.deadline = prev
 
 
 @contextmanager

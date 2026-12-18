@@ -12,7 +12,9 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Callable, Optional
 
-from ..errors import SourceBlocked
+import httpx
+
+from ..errors import BudgetSpent, LocalCooldown, SourceBlocked
 from ..models import Book, BookResult, Chapter
 from ..webfetch import looks_like_ui_skeleton
 
@@ -262,12 +264,17 @@ class Source(ABC):
         默认实现只调 fetch_chapter（单章抓取）；拿不到就放弃判断，
         绝不为了抽样去把整本抓一遍。
         """
+        from ..utils import deadline_passed
+
         if chapters is None:
             try:
                 chapters = self.read_toc(result)   # 抽样只要"够判定"的目录
             except Exception as e:  # noqa: BLE001
-                return {"ok": False, "chars": 0, "note": note_for_exception(e)}
+                return sample_error_info(e)
         if not chapters:
+            if deadline_passed():
+                return {"ok": None, "chars": 0, "note": "阶段预算用尽（未验完）",
+                        "inconclusive": True}
             return {"ok": False, "chars": 0, "note": "没有目录"}
 
         # 第 1 章经常是「作品相关 / 版权声明」，第 2 章更像正文
@@ -276,9 +283,12 @@ class Source(ABC):
         try:
             text = self.fetch_chapter(chapters[idx]) or ""
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "chars": 0, "note": note_for_exception(e)}
+            return sample_error_info(e)
 
         if not text.strip():
+            if deadline_passed():
+                return {"ok": None, "chars": 0, "note": "阶段预算用尽（未验完）",
+                        "inconclusive": True}
             # ⚠ 空串有两种结局，必须分开（2026-12-15）：
             #   ① `fetch_chapter` 还是本类占位（没覆写）→ 这个来源**没有单章接口**
             #      （Gutenberg 这类单页来源）→ 没法抽，交白卷 `ok=None`；
@@ -344,6 +354,8 @@ _STATUS_RE = re.compile(r"HTTP (\d{3})")
 
 
 def note_for_exception(e: Exception) -> str:
+    if isinstance(e, BudgetSpent):
+        return "阶段预算用尽（未验完）"
     msg = str(e)
     if _TIMEOUT_RE.search(msg):
         return "响应超时"
@@ -360,6 +372,50 @@ def note_for_exception(e: Exception) -> str:
     if "Connection" in msg or "10054" in msg or "10061" in msg:
         return "连接被拒绝"
     return _short(e)
+
+
+# 抽样抓取失败的「没结论」标记（2026-12-18）。这些不是"这本书是假的"：
+# 只是这一秒没拿到页面（超时 / 连不上 / 被反爬拒绝 / 本地限流 / 我们的预算到点）。
+_SAMPLE_TRANSIENT_NOTES = (
+    "响应超时", "连接被拒绝", "站点出错 (5", "HTTP 429", "HTTP 403",
+    "被拒绝访问 (403)", "连接被远程关闭", "连接被重置", "Server disconn",
+    "阶段预算用尽",
+)
+
+
+def sample_error_inconclusive(e: BaseException | str) -> bool:
+    """抽样时这次抓取失败，是「没有结论」还是「判假」？
+
+    判假要求**拿到了页面**却明显不是正文（空壳/登录页/控件页/404）；
+    超时、连接被重置、限流/403、本地冷却、预算到点都不是"内容假"的
+    证据 —— 把它们写成 `样本判假` 会回流来源库（`book.unreadable`），
+    连续几次还会把一本好书摘掉。
+    """
+    if isinstance(e, str):
+        note = e
+    else:
+        note = note_for_exception(e if isinstance(e, Exception)
+                                  else Exception(str(e)))
+        cur: BaseException | None = e
+        for _ in range(6):
+            if cur is None:
+                break
+            if isinstance(cur, (BudgetSpent, LocalCooldown, TimeoutError)):
+                return True
+            if isinstance(cur, httpx.TransportError):
+                return True
+            cur = cur.__cause__ or cur.__context__
+    return any(m in note for m in _SAMPLE_TRANSIENT_NOTES)
+
+
+def sample_error_info(e: Exception, t0: float = 0.0) -> dict:
+    """抽样抓不到页面时的统一回法：瞬时/我方原因 → ok=None（无结论），
+    其余（打开页面发现不是正文的错）→ ok=False（判假）。"""
+    note = note_for_exception(e)
+    if sample_error_inconclusive(e):
+        return {"ok": None, "chars": 0, "note": note,
+                "inconclusive": True, "ms": _ms(t0)}
+    return {"ok": False, "chars": 0, "note": note, "ms": _ms(t0)}
 
 
 def _ms(t0: float) -> int:

@@ -65,6 +65,10 @@ class BookResult:
     #   `正文=验4/真2/假0/未验2` + 「抽样超预算」，`可读=4` —— 2 本没验完的
     #   被当成能读。被砍的候选要能被 `_sample_one` 认出来（跑完了也别写回字段）。
     sample_cut: bool = False
+    # 抽过但**没有结论**：抓取超时/连不上/被拒/限流/阶段预算到点 —— 不是判假
+    # （2026-12-18）。与「来源没有单章接口」同为 `sample_ok=None`，但后者按约定
+    # 算可读，这一种**不算**（`readable` 要看这个标记）。
+    sample_inconclusive: bool = False
 
     source_display: str = ""        # 来源中文名（探测时回填）
     library_id: str = ""            # 已入书架的话给出 id
@@ -119,6 +123,8 @@ class BookResult:
             return False
         if self.sample_ok is not None:
             return bool(self.sample_ok)
+        if self.sample_inconclusive:
+            return False
         return self.sampled   # 抽过但没结论，才算可读；压根没抽 → 不认
 
     def to_dict(self) -> dict:

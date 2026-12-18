@@ -47,6 +47,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import httpx  # noqa: E402
+
 # 来源库一定要隔离在临时目录：本节会写 book.unreadable 的失败账，
 # 不隔离就会污染真实 cache/registry.json（与 test_discover_async 同法）。
 os.environ["NOVEL_REGISTRY"] = str(
@@ -136,8 +138,16 @@ class NoApiSrc(_FakeBase):
 
 
 class BoomSampleSrc(_FakeBase):
-    """`sample()` 自己抛异常 —— 没拿到正面证据，必须判假。"""
+    """`sample()` 自己抛**确定性**异常（页面不存在）—— 必须判假。"""
     name = "boomsample"
+
+    def sample(self, r, chapters=None):
+        raise RuntimeError("HTTP 404：页面不存在")
+
+
+class TransientSampleSrc(_FakeBase):
+    """`sample()` 自己抛**瞬时**异常（连接被远程关闭）—— 无结论，不判假。"""
+    name = "transientsample"
 
     def sample(self, r, chapters=None):
         raise RuntimeError("连接被远程关闭")
@@ -155,6 +165,45 @@ class SlowSampleSrc(_FakeBase):
         self.release.wait(30)
         self.finished.set()
         return {"ok": True, "chars": 999, "note": ""}
+
+
+class HangFetchSampleSrc(_FakeBase):
+    """抽样真的走 fetch_text，访问一个只 accept 不回包的本机端口。"""
+    name = "hangfetch"
+
+    def __init__(self, url):
+        self.url = url
+
+    def sample(self, r, chapters=None):
+        from app.sources.base import sample_error_info
+        try:
+            text = U.fetch_text(self.url)
+        except Exception as e:  # noqa: BLE001
+            return sample_error_info(e)
+        return {"ok": True, "chars": len(text or ""), "note": ""}
+
+
+class _HangClient:
+    """替身 HTTP 客户端：按传进来的 timeout 睡满再抛读超时。
+
+    为什么不连本机端口：`fetch_text` 的安全闸门会拒绝内网地址
+    （`BlockedURL`），那样测的是安全策略而不是墙钟。这里把客户端换掉，
+    记录**每次请求实际拿到的 timeout**——这就是被墙钟夹过的证据。
+    """
+
+    def __init__(self):
+        self.timeouts: list = []
+        self.stop = threading.Event()
+
+    def get(self, url, **kw):
+        to = kw.get("timeout")
+        self.timeouts.append(to)
+        wait = float(to) if isinstance(to, (int, float)) else 4.0
+        self.stop.wait(min(wait, 30.0))
+        raise httpx.ReadTimeout("timed out")
+
+    def close(self):
+        self.stop.set()
 
 
 def _run() -> int:
@@ -248,6 +297,26 @@ def _run() -> int:
         bad(f"抽样异常被吞成可读/无结论：readable={st3.get('readable')} "
             f"failed={st3.get('sample_failed')}")
 
+    # 瞬时网络异常（连接被重置/超时）→ 无结论，不是判假；不算可读、不点名到假
+    st4: dict = {}
+    res4 = E.Engine(sources=[TransientSampleSrc()]).search(
+        KW, probe=True, sample=True, discover=False, stats=st4)
+    inconc4 = st4.get("sample_inconclusive") or []
+    if (st4.get("readable") == 0 and not (st4.get("sample_failed") or [])
+            and len(inconc4) == 1 and "transientsample" in inconc4[0][0]
+            and "连接" in inconc4[0][1]):
+        ok(f"瞬时异常 → 无结论点名（不算假、不算可读）：{inconc4[0]}")
+    else:
+        bad(f"瞬时异常被算成假或可读：readable={st4.get('readable')} "
+            f"failed={st4.get('sample_failed')} inconclusive={inconc4}")
+    r4t = [x for x in res4 if x.url.startswith("http://transientsample")][0]
+    if (r4t.sample_ok is None and r4t.sample_inconclusive
+            and r4t.readable is False):
+        ok("瞬时异常候选：sample_ok=None / inconclusive=True / readable=False")
+    else:
+        bad(f"瞬时异常候选状态不对：ok={r4t.sample_ok} "
+            f"inconc={r4t.sample_inconclusive} readable={r4t.readable}")
+
     # -----------------------------------------------------------------
     section("3. 预算到点还没跑完 → 标截断、不算可读、之后也不回写")
     slow = SlowSampleSrc()
@@ -327,6 +396,14 @@ def _run() -> int:
     else:
         bad(f"sample_ledger(None)={led(None)!r}")
 
+    v4 = led({"sampled": 1, "sample_ok_n": 0, "sample_failed": [],
+              "sample_unverified": 0, "sample_unsampled": 0,
+              "sample_inconclusive": [("slow.test", "响应超时")]})["正文"]
+    if "无结论1(slow.test:响应超时)" in v4 and "假0" in v4:
+        ok(f"抽过但无结论单开一格并点名：{v4}")
+    else:
+        bad(f"无结论候选在账本里看不见/混进判假：{v4!r}")
+
     # 恒等式：可读 <= 真 + 未验；验 = 真 + 假 + 未验
     full = st  # 空壳源那一轮
     lhs = full.get("sampled", 0)
@@ -396,6 +473,23 @@ def _run() -> int:
     else:
         bad(f"异常分支没写回：sample_ok={r5b.sample_ok} 库={b1b!r}")
 
+    # 反向：瞬时异常（超时/连接被重置）不能回流失败账（不是判假）
+    trans_url = "https://book.washai.net/book/transient.html"
+    R.note_book(trans_url, title="瞬时书", host="book.washai.net",
+                chapters=3, ok=True)
+    r5c = BookResult(title="瞬时书", source="transientsample", url=trans_url)
+    r5c.available = True
+    E.Engine(sources=[TransientSampleSrc()])._sample_one(r5c)
+    b1c = R.known_book(trans_url)
+    if (r5c.sample_ok is None and r5c.sample_inconclusive
+            and r5c.readable is False
+            and int(b1c.get("fail", 0) or 0) == 0
+            and int(b1c.get("fail_streak", 0) or 0) == 0):
+        ok("反向：瞬时异常 → 无结论（不回流失败账、不算可读）")
+    else:
+        bad(f"瞬时异常被写成假/写回库：kind={r5c.sample_ok} "
+            f"inconc={r5c.sample_inconclusive} lib={b1c!r}")
+
     # 反向 1：正文能读 → 不许记失败
     good_url = "https://book.washai.net/book/good.html"
     R.note_book(good_url, title="好书", host="book.washai.net", chapters=3, ok=True)
@@ -432,6 +526,105 @@ def _run() -> int:
     else:
         bad(f"本地冷却被记成书死：{b3!r}")
     U.cooldown_clear()
+
+    # -----------------------------------------------------------------
+    section("6. 抽样墙钟：单请求超时不许超过整段预算；到点是无结论")
+    from app.errors import BudgetSpent
+    from app.registry import site_fault_why
+    from app.sources.base import sample_error_inconclusive
+
+    # 6A. 墙钟已过 → fetch_text 立刻 BudgetSpent（不再发请求）；不算站点的账
+    with U.wall_deadline(time.time() - 0.1), U.fast_mode(retries=0, timeout=5.0):
+        try:
+            U.fetch_text("http://127.0.0.1:9/never")
+            e_recip = None
+        except Exception as e:  # noqa: BLE001
+            e_recip = e
+    if isinstance(e_recip, BudgetSpent) and site_fault_why(e_recip) is None:
+        ok("墙钟用尽 → BudgetSpent，且 site_fault_why=None（不记站死）")
+    else:
+        bad(f"墙钟用尽没抛 BudgetSpent / 被记成站账：{e_recip!r}")
+
+    # 6B. 单请求超时被夹到剩余墙钟内（fast_mode 仍是 12s）
+    hc = _HangClient()
+    old_get_client = U.get_client
+    try:
+        U.get_client = lambda *a, **k: hc
+        t0 = time.time()
+        with U.wall_deadline(time.time() + 0.35), U.fast_mode(
+                retries=0, timeout=12.0):
+            try:
+                U.fetch_text("https://hang.test/chapter/1")
+                e_hang = None
+            except Exception as e:  # noqa: BLE001
+                e_hang = e
+        dt_hang = time.time() - t0
+    finally:
+        U.get_client = old_get_client
+        hc.close()
+    got_to = hc.timeouts[0] if hc.timeouts else None
+    if (dt_hang < 3.0 and e_hang is not None and got_to is not None
+            and float(got_to) <= 0.6
+            and sample_error_inconclusive(e_hang)):
+        ok(f"慢响应按剩余墙钟收手（{dt_hang:.2f}s，传给客户端 timeout={got_to} "
+           f"而不是 12s）且归为无结论")
+    else:
+        bad(f"单请求超时没认墙钟：dt={dt_hang:.2f}s timeout={got_to!r} "
+            f"err={e_hang!r}")
+
+    # 6C. _sample_one 收到墙钟：挂住的正文 → 很快返回、无结论、不写回
+    hc2 = _HangClient()
+    hang_url = "https://book.washai.net/book/hang.html"
+    try:
+        U.get_client = lambda *a, **k: hc2
+        R.note_book(hang_url, title="慢书", host="book.washai.net",
+                    chapters=3, ok=True)
+        r9 = BookResult(title="慢书", source="hangfetch", url=hang_url)
+        r9.available = True
+        eng6 = E.Engine(sources=[HangFetchSampleSrc(
+            "https://hang.test/chapter/1")])
+        t0 = time.time()
+        eng6._sample_one(r9, deadline=time.time() + 0.35)
+        dt_one = time.time() - t0
+        b9 = R.known_book(hang_url)
+    finally:
+        U.get_client = old_get_client
+        hc2.close()
+    if (dt_one < 3.0 and r9.sampled is True and r9.sample_ok is None
+            and r9.sample_inconclusive is True and r9.readable is False):
+        ok(f"_sample_one 按墙钟收手（{dt_one:.2f}s）→ 无结论、不算可读")
+    else:
+        bad(f"_sample_one 没认墙钟/判成别的：dt={dt_one:.2f} ok={r9.sample_ok} "
+            f"inconc={r9.sample_inconclusive} readable={r9.readable}")
+    if int(b9.get("fail", 0) or 0) == 0 and int(b9.get("fail_streak", 0) or 0) == 0:
+        ok("墙钟到点的慢书不回流失败账（超时≠判假）")
+    else:
+        bad(f"慢书被写回死账：{b9!r}")
+
+    # 6D. 单本抽样上限：整段预算还有 10s，也不许一个慢候选吃满它
+    hc3 = _HangClient()
+    old_book_to = E.SAMPLE_BOOK_TIMEOUT
+    try:
+        U.get_client = lambda *a, **k: hc3
+        E.SAMPLE_BOOK_TIMEOUT = 0.35
+        r10 = BookResult(title="慢书2", source="hangfetch",
+                         url="https://book.washai.net/book/hang2.html")
+        r10.available = True
+        eng7 = E.Engine(sources=[HangFetchSampleSrc(
+            "https://hang.test/chapter/2")])
+        t0 = time.time()
+        eng7._sample_one(r10, deadline=time.time() + 10.0)
+        dt_cap = time.time() - t0
+    finally:
+        E.SAMPLE_BOOK_TIMEOUT = old_book_to
+        U.get_client = old_get_client
+        hc3.close()
+    if (dt_cap < 3.0 and r10.sampled is True and r10.sample_ok is None
+            and r10.sample_inconclusive is True):
+        ok(f"单本上限生效：整段还剩 10s 时 {dt_cap:.2f}s 就收手（无结论）")
+    else:
+        bad(f"单本上限没生效：dt={dt_cap:.2f}s ok={r10.sample_ok} "
+            f"inconc={r10.sample_inconclusive}")
 
     print(f"\n结果：通过 {ok_n} · 失败 {bad_n}")
     return 1 if bad_n else 0

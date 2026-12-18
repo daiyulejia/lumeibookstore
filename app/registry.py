@@ -887,10 +887,12 @@ def site_fault_why(exc: BaseException) -> Optional[str]:
     `None` 的语义是「**我们自己决定不做这个动作**」：
       没发请求，就谈不上"对方坏了"；不记账，也不许喂熔断器。
     """
-    from .errors import is_local_cooldown     # 函数内 import：避免顶层环依赖
+    from .errors import BudgetSpent, is_local_cooldown
     from .utils import classify_fetch_error
 
-    if is_local_cooldown(exc):
+    if is_local_cooldown(exc) or isinstance(exc, BudgetSpent):
+        # 本地限流冷却、或我们自己的阶段墙钟到点（都是"我方不再等/不再发"）：
+        # 不是对方坏了，不记站的账、不喂熔断器。
         return None
     if classify_fetch_error(exc) == "slow":
         return FAIL_SLOW

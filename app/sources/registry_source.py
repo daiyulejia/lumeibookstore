@@ -50,8 +50,8 @@ from ..models import Book, BookResult, Chapter
 # 「这一条结果是不是在说这本书」只有 `normalize` 认得全（繁转简/去标点/
 # 剥 SEO 尾巴）。用裸 `in` 比对会把「三體」「《三体》（全集）」判成不匹配。
 from ..relevance import kw_terms, normalize as _norm
-from ..utils import (fast_mode, fetch_text, host_of, mark_blocked,
-                     normalize_title)
+from ..utils import (deadline_passed, fast_mode, fetch_text, host_of,
+                     mark_blocked, normalize_title)
 from .base import Source, tidy_content
 
 logger = logging.getLogger("novel.registry_source")
@@ -749,23 +749,27 @@ class RegistrySource(Source):
           抽样要是跟到底，一次搜索就多花 4 秒，把探测预算吃穿
           （线上当场出现「探测超预算，剩余候选标记为未验证」）。
         """
-        from .base import check_content_quality, note_for_exception
+        from .base import (check_content_quality, sample_error_info)
         t0 = time.time()
         if chapters is None:
             try:
                 chapters = self.read_toc(result)   # 抽样只要"够判定"的目录
             except Exception as e:  # noqa: BLE001
-                return {"ok": False, "chars": 0,
-                        "note": note_for_exception(e), "ms": _ms(t0)}
+                return sample_error_info(e, t0)
         if not chapters:
+            if deadline_passed():
+                return {"ok": None, "chars": 0, "inconclusive": True,
+                        "note": "阶段预算用尽（未验完）", "ms": _ms(t0)}
             return {"ok": False, "chars": 0, "note": "没有解析到目录", "ms": _ms(t0)}
         idx = 1 if len(chapters) > 2 else 0
         try:
             text = self.fetch_chapter(chapters[idx]) or ""
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "chars": 0,
-                    "note": note_for_exception(e), "ms": _ms(t0)}
+            return sample_error_info(e, t0)
         if not text.strip():
+            if deadline_passed():
+                return {"ok": None, "chars": 0, "inconclusive": True,
+                        "note": "阶段预算用尽（未验完）", "ms": _ms(t0)}
             return {"ok": False, "chars": 0,
                     "note": "目录能打开，但正文抓不到（多半是付费站或 JS 渲染）",
                     "ms": _ms(t0)}

@@ -29,8 +29,10 @@ from .relevance import CHAPTER_TITLE_RE
 from .relevance import rank, score as score_result
 from .sources import BUILTIN_SOURCES, DISCOVER_SOURCE
 from .sourcehealth import HEALTH
-from .sources.base import Source, note_for_exception, tidy_content
-from .utils import cooldown_left, fast_mode, fetch_text, host_of
+from .sources.base import (Source, note_for_exception, sample_error_info,
+                           tidy_content)
+from .utils import (cooldown_left, fast_mode, fetch_text, host_of,
+                    wall_deadline)
 
 logger = logging.getLogger("novel.engine")
 
@@ -225,6 +227,11 @@ SAMPLE_WORKERS = 4
 # 抽样预算从 15s 收到 10s。同理，抽样是**锦上添花的绿标**，
 # 不是「能不能读」的前提（没抽到的如实标「未验证」，不骗人）。
 SAMPLE_BUDGET = 10.0
+# 单个候选的抽样墙钟上限（秒）。阶段预算 10s 是给**整批**的，不是给一本的：
+# 一个卡住的正文页（实测 www_xbiquge_info 抽样 >10s）会吃满整段，让本来 1~2s
+# 就能验完的结果拖到 16 秒，其它候选还被标「未抽」（2026-12-18）。
+# 4.5s 是「正常抽样 0.2~2.3s、三页目录+正文最慢约 4.1s」留的余量。
+SAMPLE_BOOK_TIMEOUT = 4.5
 SAMPLE_PER_SOURCE = 2   # 同一来源最多抽样几本（抽样各要一次跨页请求）
 SAMPLE_ENOUGH = 3       # 验够几本正文本就收手
 
@@ -548,6 +555,13 @@ def sample_ledger(stats: Optional[dict]) -> dict:
          f"/真{stats.get('sample_ok_n', 0)}"
          f"/假{fail_s}"
          f"/未验{stats.get('sample_unverified', 0)}")
+    # 抽过但没结论（超时/连不上/被拒/预算到点）：与判假分开、且点名 host+原因。
+    # 不点名的话 `可读=0` 读起来像"这些书是假的"，而它其实是"我们这次没拿到页"。
+    inconc = list(stats.get("sample_inconclusive") or [])
+    if inconc:
+        ih = ",".join(f"{h}:{(w or '')[:12]}" for h, w in inconc[:3])
+        it = f"+{len(inconc) - 3}" if len(inconc) > 3 else ""
+        s += f"/无结论{len(inconc)}({ih}{it})"
     # 截断也不许沉默：可达却没轮到的候选单开一格（否则 可达 > 验+未验 追不平）。
     unsampled = int(stats.get("sample_unsampled") or 0)
     if unsampled:
@@ -1767,14 +1781,24 @@ class Engine:
                 #   sampled    真的抽过几本（sample 关掉时恒 0）
                 #   sample_ok_n  判真的几本
                 #   sample_failed 判假点名（host + 原因），**必须有名字**
-                #   sample_unver  抽过但没结论（来源没有单章接口 / 抛异常）
+                #   sample_unver  抽过但没结论（只有「来源没有单章接口」这一种；
+                #                 超时/被拒/预算到点归 sample_inconclusive）
                 "sampled": sum(1 for r in results if r.sampled),
                 "sample_ok_n": sum(1 for r in results if r.sample_ok is True),
                 "sample_failed": [
                     (host_of(r.url) or r.source, r.sample_note or "无结论")
                     for r in results if r.sample_ok is False],
+                # 抽过但没有结论（超时/连不上/被拒/阶段预算到点）——**不是判假**，
+                # 不回流失败账、也不算可读；单开一格点名，别混进「假」或「未验」。
+                "sample_inconclusive": [
+                    (host_of(r.url) or r.source, r.sample_note or "无结论")
+                    for r in results
+                    if r.sampled and r.sample_ok is None
+                    and r.sample_inconclusive],
                 "sample_unverified": sum(
-                    1 for r in results if r.sampled and r.sample_ok is None),
+                    1 for r in results
+                    if r.sampled and r.sample_ok is None
+                    and not r.sample_inconclusive),
                 # 目录可达、却连抽样机会都没轮到的（预算到点 / 提前收手 / 断开）。
                 # 它们**不算可读** —— 可读要有正面证据，没抽就是没证据。
                 "sample_unsampled": sum(
@@ -2200,10 +2224,14 @@ class Engine:
             return True
 
         pool = ThreadPoolExecutor(max_workers=min(SAMPLE_WORKERS, len(targets)))
-        futs = {pool.submit(self._sample_one, r): r for r in targets}
+        # 整段墙钟必须在**提交线程之前**算出并一路传进去（2026-12-18）：
+        # 原来 `_sample_one` 里各自 `fast_mode(timeout=12s)`（还带重试），
+        # 单枪超时比整段 SAMPLE_BUDGET=10s 还长 —— 一个慢候选必然被标
+        # `未抽`，其它候选也陪等到 10 秒。
+        deadline = time.time() + budget
+        futs = {pool.submit(self._sample_one, r, deadline): r for r in targets}
         ok = 0
         aborted = False
-        deadline = time.time() + budget
         waiting = set(futs)
         try:
             # ⚠ 与 `probe_all` 同一个坑，2026-11-02 一起修（那边当天实测白烧 24 秒）：
@@ -2229,12 +2257,15 @@ class Engine:
                     try:
                         r = fut.result()
                     except Exception as e:  # noqa: BLE001
-                        # 抽样线程自己炸了 = 没拿到正面证据 → 判假，不能留 ok=None
-                        # （ok=None 在 readable 里是「来源无单章接口」的通行证）。
+                        # 抽样线程自己炸了：瞬时/我方原因 → 无结论（不算可读、
+                        # 不回流失败账）；其余才判假。
                         r = futs[fut]
                         r.sampled = True
-                        r.sample_ok = False
+                        info = sample_error_info(e)
+                        r.sample_ok = info.get("ok")
                         r.sample_note = note_for_exception(e)
+                        if r.sample_ok is None:
+                            r.sample_inconclusive = True
                         note_unreadable_book(r)
                     if on_verified:
                         on_verified(r)
@@ -2265,23 +2296,38 @@ class Engine:
 
         return aborted
 
-    def _sample_one(self, r: BookResult) -> BookResult:
+    def _sample_one(self, r: BookResult,
+                    deadline: Optional[float] = None) -> BookResult:
         if r.sample_cut:
             return r
         src = self._find_source(r.source)
         if src is None:
             return r
+        if deadline is None:
+            deadline = time.time() + SAMPLE_BUDGET
+        # 整段预算再夹上「单本上限」：一本卡住不许吃满 10 秒。
+        book_deadline = min(deadline, time.time() + SAMPLE_BOOK_TIMEOUT)
+        left = book_deadline - time.time()
+        if left <= 0:
+            r.sample_cut = True
+            return r
         # ⚠ `sampled=True` 只在真的拿到结果之后才写（2026-12-15）：
         #   写在调用之前的话，预算到点还没跑完的候选也是「sampled + ok=None」
         #   → 被 `readable` 当成「抽过但没结论」算可读（一页正文都没验）。
+        # 单次请求超时夹在剩余预算内（`wall_deadline` 让嵌套的 fetch_text
+        # 也认这段墙钟），不重试：抽样是补绿标，等满整段只会拖垮其它候选。
         try:
-            with fast_mode():
+            with wall_deadline(book_deadline), fast_mode(
+                    retries=0, timeout=max(0.05, left)):
                 info = src.sample(r)
         except Exception as e:  # noqa: BLE001
             if r.sample_cut:
                 return r
             r.sampled = True
-            r.sample_ok = False
+            info = sample_error_info(e)
+            r.sample_ok = info.get("ok")
+            if r.sample_ok is None:
+                r.sample_inconclusive = True
             r.sample_note = note_for_exception(e)
             note_unreadable_book(r)
             return r
@@ -2289,6 +2335,8 @@ class Engine:
             return r
         r.sampled = True
         r.sample_ok = info.get("ok")
+        if r.sample_ok is None and info.get("inconclusive"):
+            r.sample_inconclusive = True
         r.sample_chars = int(info.get("chars") or 0)
         r.sample_note = info.get("note", "") or ""
         note_unreadable_book(r)

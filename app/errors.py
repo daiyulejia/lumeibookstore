@@ -76,3 +76,17 @@ def is_local_cooldown(x: object) -> bool:
     if isinstance(x, LocalCooldown):
         return True
     return LOCAL_COOLDOWN_MARK in str(x or "")
+
+
+class BudgetSpent(TimeoutError):
+    """阶段墙钟预算用尽 —— **我们不再等**，不是站点或内容有问题（2026-12-18）。
+
+    为什么单独一个类型：抽样这类"补绿标"的阶段有 10 秒预算，过去每发一个
+    请求按 `fast_mode(timeout=12s)` 各自计时、还不看剩余预算 —— 一个慢候选
+    可以吃满 10s 被标「未抽」，而它若先超时又会被 `sample()` 包成
+    `ok=False`（判假）并写回来源库（`book.unreadable` / 摘书）。
+    对复盘来说这两种都是假话：「没验完」和「书是假的」处置完全相反。
+
+    归因与 `LocalCooldown` 相同：这是我们主动收手（`site_fault_why` 返回 None，
+    不记站的账），样本抽样侧归到「无结论」（`sample_ok=None` + `sample_inconclusive`）。
+    """
