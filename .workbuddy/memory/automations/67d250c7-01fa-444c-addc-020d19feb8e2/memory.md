@@ -829,3 +829,28 @@
 - ship 39m24s 静态+真机全绿，[3/4] ssh rc=255（主机指纹变化）→ 未部署，`425791d` 已提交待 push。
 - 日报 `docs/search-review/2026-12-17.md`。欠账：① 控制台确认实例是否被重建；② 抽样单本慢 fetch
   超预算仍截断为未抽（三重门）；③ `_shape_dead` 仍要 hit==0；④ 僵尸线程 source.fail 串轮未改。
+
+## 2026-12-18（第四十六跑）
+- 线上**第 37 天不可达**：22/80/443 OPEN（80 nginx 404），8000 timeout（curl 000）；
+  SSH 公钥/密码被拒（12-17 起指纹变过，未绕过）→ 写「没有数据可判」；本地探针前 0 次真实搜索
+  → 无真实用户新案例，known-missing 不新增。
+- 首轮 19 本探针：命中 19/19、可读 18/19；13 份 `search.done` 带 `未抽1`、多本 15~17s
+  （大奉 16.4s）；《三重门》首轮 `可达=0 可读=0`（9.1s，探测 403/断连全记未回），重跑 5.9s 可读=1。
+- 主线（=12-17 欠账②）：**抽样 10s 段墙钟没传进 fetch_text + 超时/断连/403 被当判假写回来源库**。
+  - `fast_mode()` 单请求 12s > 整段 10s、`fetch_text` 不认段截止 → 一个慢候选吃满整段其余「未抽」；
+  - `sample()` 异常一律 `ok=False` → `note_unreadable_book()` 把好书判死。
+  - 修：`errors.BudgetSpent`；`utils.wall_deadline/current_deadline/deadline_passed` 线程局部墙钟，
+    `fetch_text` 夹每次请求 timeout+退避；`sources/base.py` `sample_error_inconclusive/info`
+    三态（瞬时/我方失败→`ok=None, inconclusive=True`；页面空壳才判假）；web/registry_source 同口径；
+    `registry.site_fault_why` 认 BudgetSpent；`models.BookResult.sample_inconclusive` + readable 排除；
+    `engine.SAMPLE_BOOK_TIMEOUT=4.5`、`verify_samples` 传 deadline、`_sample_one` wall_deadline +
+    `fast_mode(retries=0, timeout=left)`、stats 无结论账、`sample_ledger` 加 `无结论N(host:原因)`。
+- 判据：`test_sample_truth` 36/36（瞬时异常三态/账本无结论格/墙钟 4 项含 `_HangClient` 夹 0.35s）；
+  `mutate.py`「抽样墙钟」9/9 全抓 + 旧组抽样判据6/6、正文回流6/6、站点记账5/5；两处旧靶点重锚
+  `test_ship_chain` 27/27；其余静态+真机 19 套全绿。
+- 端到端 8123 最终 19/19 可读、最慢 12.3s；新账本 `大奉打更人 … 无结论1(www.xbiquge.info:阶段预算用尽（未验完）)`。
+- ship `logs/ship7.log` 41m08s：[0/4]~[2/4] 全绿，**[3/4] 同步失败（SSH 公钥被拒/指纹变化）→ 未部署**；
+  commit `adc5b34` 本地提交；日报 `docs/search-review/2026-12-18.md`；随后补 `git push`。
+- 欠账：① 实例 37 天不可达 + SSH 拒（需控制台确认是否重装/重建，恢复后核 md5 补 ship，
+  按 `无结论=`/`book.unreadable` 验收）；② `_shape_dead` 仍要 hit==0；③ 百度反爬/第二问相关性/
+  `is_healthy` 终身比值/~300 非小说站；④ 僵尸线程 source.fail 串轮；⑤ www.xbiquge.info 抽样持续慢/预算用尽。
