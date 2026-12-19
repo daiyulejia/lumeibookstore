@@ -186,15 +186,17 @@
 - **写完 ≠ 上线**：判"上线了"只看两条 —— 服务重启时间晚于提交时间、md5 与本地一致。
 - **有测试 ≠ 有保护**：判据必须进 `tools/ship.py` 的 `STATIC_SUITES`/`LIVE_SUITES`，
   且 `grep <文件名> tools/ship.py tools/mutate.py`。账要在日志/状态接口里，不能只在返回值里。
-- **反证靶点是判据的一部分**（10-24/10-26/11-18/11-24 栽四次）：改收手/超时/记账/搬代码那几行前，
-  先 `grep` 它是不是靶点，靶点文本**从源码复制**。**搬走一段代码 = 靶点脱节 = 静默失效**。
+- **反证靶点是判据的一部分**（栽四次）：改收手/超时/记账前先 `grep` 是否靶点，靶点文本从源码复制；
+  **搬走代码 = 靶点脱节 = 静默失效**。
 - **`mutate_pending.json` / `mutate.lock` 残留**：残留会被写回、**静默回滚当天的新代码**
   （已加 60 分钟时效闸门）；锁按 pid 判活，死了删 `dist/tmp/mutate.lock`。
   `mutate.py` 与 `ship.py` **不能并发**。
 - **测试判据也要防"顺手把旧 bug 写成断言"**：先问 ①这量会不会只因环境变（**别用耗时阈值**）
-  ②把功能拆掉这条还绿吗 ③只验正向没验反向吗。
-- **Windows 管道 = GBK**：横幅 `⇄` 曾在 `uvicorn.run()` 前打死进程（542 次/上午）。
-  修法是加固 stdio（只放宽 `errors`）；判据须自造 `PYTHONIOENCODING=gbk`。
+  ②把功能拆掉这条还绿吗 ③只验正向没验反向吗。**源码级接线断言别用宽正则**（12-19）：
+  新增的同类赋值（`from_registry` 里 `r.chapter_note = str(b["note"])`）会把旧正则喂成恒真，
+  删掉被测语句测试仍绿 → 断言必须整块匹配被测上下文（含触发条件那一行）。
+- **Windows 管道 = GBK**：`uvicorn.run()` 前横幅 `⇄` 曾打死进程；修法是 stdio 放宽 `errors`，
+  判据自造 `PYTHONIOENCODING=gbk`。
 - `env -u http_proxy …` 在本机 Git Bash 下**静默 exit=0 无输出** → 用 `unset …; …`。
 - 本机 `tools/probe_search.py --local` 是"没有线上流量时"唯一可用的尺子；它自己坏了会伪装成
   产品坏了（`schema_error` 单独判，绝不混进"0 条"）。
