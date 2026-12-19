@@ -165,6 +165,11 @@ def from_registry(keyword: str, *, limit: int = 8) -> list[BookResult]:
         r.lib_fail_streak = int(b.get("fail_streak", 0) or 0)
         host = b.get("host", "")
         r.note = f"来自 {registry.site_label(host)}" if host else ""
+        # 来源库里存过的「目录可能不全」要原样交回（2026-12-19）。
+        # 不交回的话，库命中这条最常走的路反而看不到警告：结果卡显示
+        # 「目录 12 章」和"这本书就是 12 章"一模一样。
+        if b.get("note"):
+            r.chapter_note = str(b["note"])
         out.append(r)
     return out
 

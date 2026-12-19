@@ -329,8 +329,43 @@ MUTATIONS: list[Mutation] = [
     Mutation("toc", "配置源正则一读就收手（看着完整就不再跟分页）",
              CONF,
              "        if len(merged) <= len(chapters):\n"
-             "            return chapters",
-             "        return chapters",
+             "            return chapters, toc_note",
+             "        return chapters, toc_note",
+             TOC_TEST),
+    Mutation("toc", "配置源丢掉「还有几页没跟完」的提示（不全=- 假的完整）",
+             CONF,
+             "            for i, c in enumerate(merged, 1)\n"
+             "        ], toc_note",
+             "            for i, c in enumerate(merged, 1)\n"
+             '        ], ""',
+             TOC_TEST),
+    Mutation("toc", "配置源 _load_detail 不回传目录提示（中间层吞掉）",
+             CONF,
+             '        return {"title": title, "author": author, "chapters": chapters,\n'
+             '                "chapter_note": chapter_note}',
+             '        return {"title": title, "author": author, "chapters": chapters,\n'
+             '                "chapter_note": ""}',
+             TOC_TEST),
+    Mutation("toc", "配置源 read_toc/get_chapters 不把目录提示挂到结果上",
+             CONF,
+             "        if note and not result.chapter_note:\n"
+             "            result.chapter_note = note",
+             "        if False:\n"
+             "            result.chapter_note = note",
+             TOC_TEST),
+    Mutation("toc", "自有来源 read_toc 丢掉目录不全提示（只有 web 那条路看得见）",
+             REGSRC,
+             '        if data.get("chapter_note") and not result.chapter_note:\n'
+             '            result.chapter_note = str(data["chapter_note"])',
+             '        if False:\n'
+             '            result.chapter_note = str(data["chapter_note"])',
+             TOC_TEST),
+    Mutation("toc", "库命中丢掉存下来的「目录可能不全」警告",
+             DISCOVERY,
+             '        if b.get("note"):\n'
+             '            r.chapter_note = str(b["note"])',
+             '        if False:\n'
+             '            r.chapter_note = str(b["note"])',
              TOC_TEST),
     Mutation("toc", "「目录可能不全」只写日志、不写进用户看得见的那一步",
              ADAP,

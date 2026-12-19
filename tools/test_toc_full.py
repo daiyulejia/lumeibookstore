@@ -788,11 +788,107 @@ def main() -> int:
     with FakeNet({_cbase: _c1, _cpage(2): _c2}) as _fn:
         C.fetch_text = _fn
         try:
-            _out = _C._repair_toc(_cchs, _c1, _cbase)
+            _out, _out_note = _C._repair_toc(_cchs, _c1, _cbase)
         finally:
             C.fetch_text = _old_cf
     check("配置源也要跟分页（8 → 12 章，不是「看着完整」就收手）",
           len(_out) == 12, f"{len(_out)} 章")
+
+    # ---- D6. 目录不全提示必须走到 BookResult.chapter_note（2026-12-19）----
+    # 现场：配置源 www_xbiquge_info 的《斗破苍穹》实际 20 页 1908 章，
+    # 探测只跟 3 页拿到 313/413 章，而 `verify.ok ... 不全=-` ——
+    # 配置源把 `upgrade_toc` 的提示丢了；`RegistrySource.read_toc` 没抄
+    # web.py 那两行；`from_registry` 也没把库里存的 note 交回结果。
+    # 三条路各补一条断言 + 反向断言（完整目录不许被标成不全）。
+    from app.models import BookResult as _BR6
+    from app import discovery as _D6
+    from app.sources.registry_source import RegistrySource as _RS6
+
+    _B6 = "https://t.test/0/99/"
+    _P6 = lambda k: f"https://t.test/0/99/index_{k}.html"
+    def _pg6(nums, nxt):
+        links = "".join(f'<a href="/0/99/{n}.html">第{n}章 喵</a>' for n in nums)
+        if nxt:
+            links += f'<a href="/0/99/index_{nxt}.html">{nxt}</a>'
+        return f'<html><body><div id="list">{links}</div></body></html>'
+    _pages6 = {_B6: _pg6(range(1, 9), 2)}
+    for _k in range(2, 6):
+        _pages6[_P6(_k)] = _pg6(
+            range((_k - 1) * 4 + 5, (_k - 1) * 4 + 9),
+            _k + 1 if _k < 5 else 0)
+    _C6 = C.ConfiguredSource({"name": "_toc_cfg6", "base_url": "https://t.test/"})
+    _old_cf6 = C.fetch_text
+    with FakeNet(_pages6) as _fn6:
+        C.fetch_text = _fn6
+        try:
+            _r6 = _BR6(title="大部头", source="_toc_cfg6", url=_B6)
+            _out6 = _C6.read_toc(_r6, full=False)
+            _r6p = _BR6(title="大部头", source="_toc_cfg6", url=_B6)
+            _info6 = _C6.probe(_r6p)
+        finally:
+            C.fetch_text = _old_cf6
+    check("配置源只跟 3 页、后面还有下一页时，read_toc 必须如实标『不全』",
+          bool(_r6.chapter_note), f"note={_r6.chapter_note!r} 章={len(_out6)}")
+    check("…而且真的比正则初读多了章节（不是根本没拼）",
+          len(_out6) > 8, f"{len(_out6)} 章")
+    check("…走 Source.probe 那条路也保留提醒（供 verify.ok 不全= 使用）",
+          bool(_info6.get("ok")) and bool(_r6p.chapter_note),
+          f"ok={_info6.get('ok')} note={_r6p.chapter_note!r}")
+
+    _B6ok = "https://t.test/0/97/"
+    _pg6ok = ('<html><body><div id="list">'
+              + "".join(f'<a href="/0/97/{i}.html">第{i}章 喵</a>' for i in range(1, 11))
+              + "</div></body></html>")
+    _old_cf6 = C.fetch_text
+    with FakeNet({_B6ok: _pg6ok}) as _fn6b:
+        C.fetch_text = _fn6b
+        try:
+            _r6ok = _BR6(title="短书", source="_toc_cfg6", url=_B6ok)
+            _C6.read_toc(_r6ok, full=False)
+        finally:
+            C.fetch_text = _old_cf6
+    check("反证：单页完整目录不许被标成『不全』（狼来了比不说更坏）",
+          _r6ok.chapter_note == "", repr(_r6ok.chapter_note))
+
+    _rs6 = _RS6()
+    _old_pg6 = _D6.page_of
+    try:
+        _D6.page_of = lambda url, full=False: {
+            "kind": "toc", "toc": [{"title": "第1章", "url": url + "1.html"}],
+            "chapter_note": "站点只列出部分章节"}
+        _rr6 = _BR6(title="书", url="https://t.test/book/1/")
+        _rs6.read_toc(_rr6, full=False)
+        check("自有来源（RegistrySource）read_toc 也要带出目录不全提示",
+              _rr6.chapter_note == "站点只列出部分章节", repr(_rr6.chapter_note))
+        _D6.page_of = lambda url, full=False: {
+            "kind": "toc", "toc": [{"title": "第1章", "url": url + "1.html"}],
+            "chapter_note": ""}
+        _rr6b = _BR6(title="书", url="https://t.test/book/2/")
+        _rs6.read_toc(_rr6b, full=False)
+        check("反证：自有来源完整目录不标不全",
+              _rr6b.chapter_note == "", repr(_rr6b.chapter_note))
+    finally:
+        _D6.page_of = _old_pg6
+
+    _old_fb6 = _D6.registry.find_books
+    try:
+        _D6.registry.find_books = lambda kw, limit=8: [
+            {"url": "https://t.test/book/3/", "title": "大部头", "host": "t.test",
+             "note": "这份目录可能不完整，只含部分章节", "chapters": 12}]
+        _hit6 = _D6.from_registry("大部头")
+        check("库命中也要把存下来的目录不全警告交回结果",
+              bool(_hit6)
+              and _hit6[0].chapter_note == "这份目录可能不完整，只含部分章节",
+              repr(_hit6[0].chapter_note) if _hit6 else "no hit")
+        _D6.registry.find_books = lambda kw, limit=8: [
+            {"url": "https://t.test/book/4/", "title": "大部头二",
+             "host": "t.test", "chapters": 20}]
+        _hit6b = _D6.from_registry("大部头二")
+        check("反证：库里没有警告的命中不凭空标不全",
+              bool(_hit6b) and _hit6b[0].chapter_note == "",
+              repr(_hit6b[0].chapter_note) if _hit6b else "no hit")
+    finally:
+        _D6.registry.find_books = _old_fb6
 
     print("\n" + "=" * 62)
     print(f"通过 {_passed} · 失败 {len(_fail)}")

@@ -186,6 +186,7 @@ class ConfiguredSource(Source):
             result.title = data["title"]
         if data.get("author") and not result.author:
             result.author = data["author"]
+        self._carry_chapter_note(result, data)
         return data["chapters"]
 
     def get_chapters(self, result: BookResult) -> list[Chapter]:
@@ -199,12 +200,26 @@ class ConfiguredSource(Source):
             result.title = data["title"]
         if data.get("author") and not result.author:
             result.author = data["author"]
+        self._carry_chapter_note(result, data)
         return data["chapters"]
+
+    @staticmethod
+    def _carry_chapter_note(result: BookResult, data: dict) -> None:
+        """目录不全的提醒要挂到结果上（2026-12-19）。
+
+        原来 `_repair_toc` 把 `upgrade_toc` 返回的提示丢了，于是探测只跟
+        3 页拿到 313/413 章时，`verify.ok 不全=-`、界面也不出警告 ——
+        与联网发现那条路的处理不一致（那条会写 `r.chapter_note`）。
+        """
+        note = str(data.get("chapter_note") or "").strip()
+        if note and not result.chapter_note:
+            result.chapter_note = note
 
     def _load_detail(self, result: BookResult, *, fast: bool = False) -> dict:
         html = fetch_text(result.url, encoding=self.encoding)
         chapters = self._chapters_by_regex(html, result.url)
-        chapters = self._repair_toc(chapters, html, result.url, fast=fast)
+        chapters, chapter_note = self._repair_toc(
+            chapters, html, result.url, fast=fast)
         title = ""
         author = ""
         if self.cfg.get("book_title_re"):
@@ -213,7 +228,8 @@ class ConfiguredSource(Source):
                 title = clean_text(t)
         if self.cfg.get("book_author_re"):
             author = clean_text(self._extract(self.cfg["book_author_re"], html) or "")
-        return {"title": title, "author": author, "chapters": chapters}
+        return {"title": title, "author": author, "chapters": chapters,
+                "chapter_note": chapter_note}
 
     def _chapters_by_regex(self, html: str, base: str) -> list[Chapter]:
         """按学到的 `chapter_re` 抽目录（纯静态、不发网络请求）。"""
@@ -244,7 +260,7 @@ class ConfiguredSource(Source):
 
     def _repair_toc(
         self, chapters: list[Chapter], html: str, base: str, *, fast: bool = False
-    ) -> list[Chapter]:
+    ) -> tuple[list[Chapter], str]:
         """目录太少、或明显只有一部分时，退回**通用启发式**再取一次。
 
         为什么非有这一步不可（2026-10-14 实测 `www.zxs8.net`）：
@@ -282,7 +298,7 @@ class ConfiguredSource(Source):
         main, latest = webfetch._split_toc_sections(html, base)
         if latest and len(main) >= max(8, len(picked) // 2):
             picked, tail = main, latest
-        merged, _url, _note = webfetch.upgrade_toc(
+        merged, _url, toc_note = webfetch.upgrade_toc(
             picked, html, base,
             budget=(webfetch.TOC_MERGE_PAGES if fast
                     else webfetch.TOC_MERGE_FULL_PAGES),
@@ -292,13 +308,13 @@ class ConfiguredSource(Source):
             _seen = {c.get("url") for c in merged if c.get("url")}
             merged = list(merged) + [c for c in tail if c.get("url") not in _seen]
         if len(merged) <= len(chapters):
-            return chapters
+            return chapters, toc_note
         logger.info("目录兜底：%s 正则 %d 章 → 合并分页后 %d 章",
                     base, len(chapters), len(merged))
         return [
             Chapter(index=i, title=str(c.get("title") or ""), url=str(c.get("url") or ""))
             for i, c in enumerate(merged, 1)
-        ]
+        ], toc_note
 
     # ---------- 正文 ----------
     def fetch(self, result: BookResult, progress=None, limit=None, stop=None) -> Book:

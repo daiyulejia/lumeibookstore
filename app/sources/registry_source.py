@@ -686,6 +686,11 @@ class RegistrySource(Source):
             result.author = data["author"]
         if data.get("intro") and not result.intro:
             result.intro = data["intro"]
+        # 「目录只跟了 3 页」的提醒也要带出来（2026-12-19）。与 web.py 同一口径：
+        # 原来这里只回填书名/作者/简介，提示被丢掉 → 探测 `不全=-`、
+        # 用户界面也不出警告，只显示一个偏小的章数。
+        if data.get("chapter_note") and not result.chapter_note:
+            result.chapter_note = str(data["chapter_note"])
         # 顺手把封面带回来 —— 探测本来就要打开这页，白拿的。
         if data.get("cover") and not result.cover:
             result.cover = data["cover"]
