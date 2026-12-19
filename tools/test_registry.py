@@ -238,8 +238,11 @@ def main() -> int:
         check("发现 / 体检两处都交出了目录结论", len(wires) == 2,
               f"找到 {len(wires)} 处：{[w[:40] for w in wires]}")
         # 结论还得**挂到返回结果上**才传得到接口和界面（r.chapter_note）。
+        # 断言必须钉住「`data["chapter_note"]` 挂到 `r` 上」这一整块；
+        # 宽成 `r.chapter_note = str(` 会被 `from_registry` 里的
+        # `r.chapter_note = str(b["note"])` 喂成恒真 —— 突变删掉赋值仍绿（12-19 实测）。
         check("目录结论会挂到返回结果上（界面才拿得到）",
-              bool(re.search(r"r\.chapter_note\s*=\s*str\(", disc)))
+              bool(re.search(r'if data\.get\("chapter_note"\):\s*\n\s*r\.chapter_note\s*=\s*str\(data\["chapter_note"\]\)', disc)))
 
         # -----------------------------------------------------------------
         print("\n—— 「可搜源」全项目只有一个判据 ——")
