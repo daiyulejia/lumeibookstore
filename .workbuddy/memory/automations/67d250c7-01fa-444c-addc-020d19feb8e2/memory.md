@@ -854,3 +854,21 @@
 - 欠账：① 实例 37 天不可达 + SSH 拒（需控制台确认是否重装/重建，恢复后核 md5 补 ship，
   按 `无结论=`/`book.unreadable` 验收）；② `_shape_dead` 仍要 hit==0；③ 百度反爬/第二问相关性/
   `is_healthy` 终身比值/~300 非小说站；④ 僵尸线程 source.fail 串轮；⑤ www.xbiquge.info 抽样持续慢/预算用尽。
+
+## 2026-12-19（第四十七跑）
+- 线上**第 38 天不可达**（8000 timeout、SSH 主机指纹变化且公钥被拒）→ 写「没有数据可判」；
+  本地 12-18 日志探针前 0 次真实搜索 → 无真实新案例，known-missing 不新增。
+- 8123 探针 19 本：命中 19/19、可读 19/19、卡满 0（2.8~10.7s）；修复后复测 6/6（夜 14.6s、长夜 15.1s）。
+- 主线：**目录不全提示 `chapter_note` 三条路丢失（残目录当完整交界面）**：configured `_repair_toc`
+  丢 `toc_note`、`registry_source.read_toc` 未回填、`discovery.from_registry` 未挂库中 `note`；
+  现场 `verify.ok 源=www_xbiquge_info 斗破苍穹 章=413 不全=-`（全书 1908 章，只跟 3 页）、
+  库 199 本 37 本带 note 全不显示。修：`_repair_toc -> (chapters, toc_note)`、`_load_detail` 带
+  `chapter_note`、`_carry_chapter_note`、registry_source/from_registry 回填。
+- 判据：`test_toc_full` 新增 D6 组 8 项 → 116/116；`mutate.py toc` 新增 5 条+重锚 → 25 条 0 问题。
+- ship 首跑红：新代码 `r.chapter_note = str(b["note"])` 把 `test_registry.py` 宽正则喂成恒真，
+  旧突变「目录结论不再挂到返回结果上」存活；收紧为整块匹配 → test_registry 228/228、
+  mutate registry 12 条 0 问题、✓ 被抓住。
+- ship2 `logs/ship2-1219.log` 41m07s：[0/4]~[2/4] 全绿，**[3/4] 同步失败（SSH 被拒/指纹变化）→ 未部署**；
+  commit `c284fb6`、`8756868`、`5e69261` 已 push 到 main（GitHub）。
+- 日报 `docs/search-review/2026-12-19.md`；欠账：① 实例 38 天不可达需控制台确认、恢复后核 md5 补 ship；
+  ② 12-18 旧账；③ 探测 3 页章数仍可能被当全书（提示已到，章数未标 ≥N，考虑 `toc_partial`/UI ≥N）。
