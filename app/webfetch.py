@@ -1632,73 +1632,117 @@ def _visible(s: str) -> str:
     return re.sub(r"\n[ \t]*(\n[ \t]*)+", "\n", s)
 
 
+def _content_cands(html: str) -> list[tuple[str, str, int]]:
+    """扫出所有容器块 → (开标签小写, 可见文字, 链接数)。"""
+    cands: list[tuple[str, str, int]] = []
+    for open_tag, inner in _div_blocks(unwrap_writeln(html)):
+        text = _visible(inner).strip()
+        if text:
+            cands.append((open_tag.lower(), text, len(_A_RE.findall(inner))))
+    return cands
+
+
+def _choose_content_block(
+    cands: list[tuple[str, str, int]], min_chars: int
+) -> tuple[str, str]:
+    """从候选块里挑正文，返回 (容器开标签小写, 正文)；选不出回 ("", "")。
+
+    2026-12-20 重写（《追风筝的人》@www.kepub.net 现场）：
+
+      真页 `<div id="content">` 里是 5109 字正文，同一页的广告弹窗
+      `<div id="mini-window-content">` 211 字也含 `content`。原第 2 步
+      「常见命名，命中多层取最内层（最短）」于是选走了 211 字的广告块：
+      抽出 99 字 → 判「正文只有 99 字 / 正文抓不到」→ `book.unreadable`
+      写回来源库，好书的 fail_streak 还会随每次搜索上涨。
+
+      规则：
+        · 命中 `_CONTENT_HINTS` 的块优先（那是站方自报的"正文容器"）。
+          命中多块时**按密度分（字数 - 30×链接）比**，与最高分差 10% 以内
+          的算"同一份正文的多层包装"，这时取最短（最内层）的那块，以免
+          把外层导航/面包屑一起交出去；211 字广告 vs 5109 字正文差一个
+          数量级，直接被淘汰。
+        · 但若某个**名字没命中**的块跟命中块**互不包含**（不是外层包装），
+          且密度超过命中块 2 倍，说明真正的大段正文叫的是别的名字
+          （`article` / 自定义 class）→ 退回密度兜底，不被名字骗。
+    """
+    long = [
+        (low, text, len(text) - 30 * links)
+        for low, text, links in cands
+        if len(text) >= min_chars
+    ]
+    if not long:
+        return "", ""
+
+    def _hinted(low: str) -> bool:
+        return any(k in low for k in _CONTENT_HINTS)
+
+    keyed = [c for c in long if _hinted(c[0])]
+    if keyed:
+        mx = max(c[2] for c in keyed)
+        if mx > 0:
+            near = [c for c in keyed if c[2] >= mx * 0.9]
+            near.sort(key=lambda c: (len(c[1]), -c[2]))
+            k_low, k_text, k_sc = near[0]
+            other = None
+            for low, text, sc in long:
+                if _hinted(low) or (k_text and k_text in text):
+                    continue
+                if other is None or sc > other[2]:
+                    other = (low, text, sc)
+            if other is None or other[2] <= max(k_sc, 1) * 2.0:
+                return k_low, k_text
+
+    # 兜底：文本密度最高（字数 - 链接惩罚）
+    best, best_key = ("", ""), None
+    for low, text, sc in long:
+        if sc <= 0:
+            continue
+        key = (sc, -len(text))
+        if best_key is None or key > best_key:
+            best, best_key = (low, text), key
+    return best
+
+
 def extract_content(html: str, *, hint: str = "", min_chars: int = 200) -> str:
     """找出正文。hint 是上次在这个站学到的容器名。"""
     # 正文可能是 base64 + document.writeln 写出来的（见 unwrap_writeln）——
     # 必须先还原，否则整页 HTML 里一个正文字符都没有。
-    html = unwrap_writeln(html)
-    blocks = _div_blocks(html)
-    if not blocks:
-        return ""
-
-    # 预计算一次，后面三种策略共用
-    cands: list[tuple[str, str, int]] = []
-    for open_tag, inner in blocks:
-        text = _visible(inner).strip()
-        if not text:
-            continue
-        cands.append((open_tag.lower(), text, len(_A_RE.findall(inner))))
+    cands = _content_cands(html)
     if not cands:
         return ""
 
-    # 1) 上次学到的容器名，优先
+    # 1) 上次学到的容器名，优先（同名多块时仍按密度取，不取「最短」）
     if hint:
         h = hint.lower()
-        for low, text, _l in cands:
-            if h in low and len(text) >= min_chars:
-                return text
-
-    # 2) 常见命名（同一个名字可能命中多层，取最内层）
-    for key in _CONTENT_HINTS:
-        best = ""
-        for low, text, _l in cands:
-            if key in low and len(text) >= min_chars:
-                if not best or len(text) < len(best):
-                    best = text
+        best, best_key = "", None
+        for low, text, links in cands:
+            if len(text) < min_chars or h not in low:
+                continue
+            sc = len(text) - 30 * links
+            key = (sc, -len(text))
+            if best_key is None or key > best_key:
+                best, best_key = text, key
         if best:
             return best
 
-    # 3) 兜底：文本密度最高（字数 - 链接惩罚）
-    best, best_score = "", 0
-    for _low, text, links in cands:
-        if len(text) < min_chars:
-            continue
-        sc = len(text) - 30 * links
-        if sc > best_score:
-            best, best_score = text, sc
-    return best
+    # 2) 常见命名 / 3) 密度兜底（规则见 `_choose_content_block`）
+    return _choose_content_block(cands, min_chars)[1]
 
 
 def extract_content_hint(html: str, *, min_chars: int = 200) -> str:
     """反推出「哪个容器名装着正文」—— 用于学习。
 
     返回形如 `id="htmlcontent"` 里那个 `htmlcontent`，学不到就空串。
+
+    ⚠ 与 `extract_content` 共用同一把选块尺：取「够长里最短的」会把
+      211 字的 `mini-window-content` 广告块学成正文容器
+      （2026-12-20《追风筝的人》@kepub.net）。
     """
-    html = unwrap_writeln(html)
-    blocks = _div_blocks(html)
-    best_tag, best_len = "", 0
-    for open_tag, inner in blocks:
-        text = _visible(inner).strip()
-        if len(text) < min_chars:
-            continue
-        if best_len == 0 or (len(text) < best_len and len(text) >= min_chars):
-            # 取「够长里最短的」= 最内层
-            if best_len == 0 or len(text) < best_len:
-                best_tag, best_len = open_tag, len(text)
-    if not best_tag:
+    low, _text = _choose_content_block(_content_cands(html), min_chars)
+    if not low:
         return ""
     for key in _CONTENT_HINTS:
-        if key in best_tag.lower():
+        if key in low:
             return key
     return ""
 

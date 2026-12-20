@@ -290,6 +290,10 @@ STATIC_SUITES = [
     # 两个坑叠起来就是「冷门严肃文学永远搜不到」——不报错，只表现为书没有。
     # 见 tools/test_toc_anchor.py 的注释（含"猜你喜欢"误判的反证）。
     ("test_toc_anchor.py", "目录识别（slug 站 / 散文集）"),
+    # 正文选块（2026-12-20《追风筝的人》@kepub.net）：名字带 content 的
+    # 211 字广告弹窗（mini-window-content）按「取最短」夺走 5109 字正文 →
+    # 抽样判假 → 好书被写回 `book.unreadable` 且 fail_streak 上涨。
+    ("test_content_pick.py", "正文选块（体积/名字）"),
     # sites.json 是**站点配置**（不是缓存）：它坏了 = 内置来源 + 用户自己加过的
     # 站一起消失。原实现有两条路会毁掉它：直接 write_text（先清空再写，
     # 中途被杀留半截）、读失败时照样写（把整份配置改写成一条）。

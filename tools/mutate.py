@@ -98,6 +98,8 @@ RANKS_JS = ROOT / "app" / "static" / "js" / "ranks.js"
 APP_CSS = ROOT / "app" / "static" / "css" / "app.css"
 
 TOC_TEST = ROOT / "tools" / "test_toc_full.py"
+# 正文选块（2026-12-20）：名字带 content 的 211 字广告块 vs 5109 字正文。
+PICK_TEST = ROOT / "tools" / "test_content_pick.py"
 # 目录识别 + 联网账本（`web_ledger` 的 `拒=` 那一格在这里验）。
 ANCHOR_TEST = ROOT / "tools" / "test_toc_anchor.py"
 SAVE_TEST = ROOT / "tools" / "test_adapt_save.py"
@@ -3516,6 +3518,42 @@ MUTATIONS: list[Mutation] = [
              '        s += f"/无结论{len(inconc)}({ih}{it})"',
              '        s += ""',
              SAMPLE_TEST),
+
+    # ---- 正文选块：名字带 content 的小广告块截胡正文（2026-12-20）----------
+    # 现场《追风筝的人》@www.kepub.net：`<div id="content">` 里 5109 字正文，
+    # 同页 `<div id="mini-window-content">` 211 字广告；"取最短（最内层）"选中广告
+    # → 抽出 99 字 → 判「正文抓不到」→ 好书写回 book.unreadable / fail_streak 上涨。
+    Mutation("正文选块", "命中容器名后又退回「取最短」（211 字广告夺走 5109 字正文）",
+             WEB,
+             "            near = [c for c in keyed if c[2] >= mx * 0.9]",
+             "            near = list(keyed)",
+             PICK_TEST),
+    Mutation("正文选块", "学到 hint 时按文档顺序取第一个（广告先行时带出广告块）",
+             WEB,
+             "            sc = len(text) - 30 * links\n"
+             "            key = (sc, -len(text))\n"
+             "            if best_key is None or key > best_key:\n"
+             "                best, best_key = text, key",
+             "            key = (len(text), -links)\n"
+             "            if best_key is None:\n"
+             "                best, best_key = text, key",
+             PICK_TEST),
+    Mutation("正文选块", "非命中名的正文块再大也不回退（word_read 小广告压过 article）",
+             WEB,
+             "            if other is None or other[2] <= max(k_sc, 1) * 2.0:\n"
+             "                return k_low, k_text",
+             "            if True:\n"
+             "                return k_low, k_text",
+             PICK_TEST),
+    Mutation("正文选块", "extract_content_hint 恒返回空串（学不到容器名）",
+             WEB,
+             "    low, _text = _choose_content_block(_content_cands(html), min_chars)\n"
+             "    if not low:\n"
+             "        return \"\"",
+             "    low, _text = \"\", \"\"\n"
+             "    if not low:\n"
+             "        return \"\"",
+             PICK_TEST),
 ]
 
 
