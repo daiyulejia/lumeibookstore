@@ -872,3 +872,20 @@
   commit `c284fb6`、`8756868`、`5e69261` 已 push 到 main（GitHub）。
 - 日报 `docs/search-review/2026-12-19.md`；欠账：① 实例 38 天不可达需控制台确认、恢复后核 md5 补 ship；
   ② 12-18 旧账；③ 探测 3 页章数仍可能被当全书（提示已到，章数未标 ≥N，考虑 `toc_partial`/UI ≥N）。
+
+## 2026-12-20（第四十八跑）
+- 线上**第 39 天不可达**（8000 timeout、SSH 公钥被拒）→ 写「没有数据可判」；本地 12-20 零真实搜索
+  → known-missing 不新增。8123 旧进程（12-19 09:25 < 昨天 09:27 提交）→ 先重启再量。
+- 探针 19 本 19/19 可读；第二批 28 本 23/28 可读。主线《追风筝的人》@kepub.net：
+  `extract_content()`「同名取最短」把 211 字广告弹窗 `mini-window-content` 当正文
+  （真 `<div id="content">` 5109 字）→ 抽 99 字 → sample 判假 → `book.unreadable` 写回好书。
+- 修：`_content_cands/_choose_content_block` 按密度分选块（10% 内取最内层；非命中名互不包含
+  且 >2 倍才回退密度兜底；hint 共用）；新增 `test_content_pick.py` 15 项进 STATIC_SUITES；
+  mutate 新组「正文选块」4 条 4/4 全抓、逐字节还原。
+- 修复后 sample(kepub)=ok True/5109 字/805ms；复测《追风筝的人》可读本=1、库 fail_streak 自愈。
+- 其余 0 可读：一句顶一万句（guidaye Cloudflare 403）、繁花（库候选是另一本同名塔读网文 +
+  联网只回电视剧页）、挪威的森林（番茄正文 JS）、我们仨（known-missing）。
+- ship 41m16s：静态 + 真机 19 套全绿，**[3/4] SSH 同步失败 → 未部署**（线上仍 `6adaf5a`）；
+  commit `eff4dd3` 本地，随日报 push。日报 `docs/search-review/2026-12-20.md`。
+- 欠账：① 实例 39 天不可达+SSH 拒，控制台确认，恢复后核 md5 补 ship；② 一句顶一万句/繁花待再复现；
+  ③ 番茄正文 JS 无适配；④ 老账（_shape_dead hit==0、百度反爬、第二问相关性、is_healthy 终身比值）。

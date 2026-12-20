@@ -175,6 +175,13 @@
   瞬时/我方失败 → `sample_inconclusive=True`（`ok=None`、`readable=False`、不回流库、账本
   单开 `无结论N(host:原因)`）；拿到页面但空壳/登录页才判假。问：**这个 None/False 合并了哪几种结局？**
 
+- **「同名取最短」选正文 = 被小广告块截胡**（12-20《追风筝的人》@kepub.net）：真正文
+  `<div id="content">` 5109 字，同页广告 `<div id="mini-window-content">` 211 字也含
+  `content` → 取最短选走广告 → 抽 99 字判「正文抓不到」→ `book.unreadable` 写好书写死。
+  修：`webfetch._choose_content_block` 按密度分（字数−30×链接）比，差 ≤10% 才取最内层；
+  非命中名块互不包含且 >2 倍才回退密度兜底；`extract_content_hint` 共用同一把尺。
+  凡"多个同名容器取最内层"，先问：**最内层一定在正文里吗？旁边有没有同名的小块？**
+
 - **另一个线程的产出也要进收手判据，join 必用剩余预算**（12-17）：并行联网兜底 1.5s 就交回候选，
   主循环只看本地 `streamed` + `web_box` 写入无唤醒 → 照样等本地硬上限 20s → 22s 总预算吃光 →
   `可达=1 可读=0 未抽1`；本地晚到结果时 `join(timeout=HARD+5)` 又不知总预算 → 陪慢联网线程到 13s。
