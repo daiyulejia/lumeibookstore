@@ -889,3 +889,17 @@
   commit `eff4dd3` 本地，随日报 push。日报 `docs/search-review/2026-12-20.md`。
 - 欠账：① 实例 39 天不可达+SSH 拒，控制台确认，恢复后核 md5 补 ship；② 一句顶一万句/繁花待再复现；
   ③ 番茄正文 JS 无适配；④ 老账（_shape_dead hit==0、百度反爬、第二问相关性、is_healthy 终身比值）。
+
+## 2026-12-21（第四十九跑）
+- 线上**第 40 天不可达**（8000 timeout、SSH 主机指纹变化/公钥被拒）→ 写「没有数据可判」；
+  本地无真实用户搜索（12-20 85 条全是探针/自检）→ known-missing 不新增。
+- 8123 当前代码探针 20 本：命中 20/20、可读 19/20。唯一 0 可读《重生之爷太重口了》：
+  候选 1 可达 1 可读 0，mele6.net 章节页抽样 403「访问受限」。
+- 根因：**站点按 UA 选择性 403** —— 同一秒桌面 Chrome UA 403、iPhone Safari UA 200
+  （非频率/非 Referer）。另 wyshu 8 个分类页同样桌面 403/移动 200（旧账索引永远冷）。
+- 修：`utils.fetch_text` 403 换一次 `MOBILE_UA` 再放弃 + 日志点名；`webfetch.reading_next_url`
+  增加锚点 `<a rel=next href=…_2.html>` 候选（移动页拆章只取 1/2 页 → 412→835 字）。
+  判据 test_fetch_cooldown ⑥/⑥b、test_toc_full D2，mutate 抓取重试+2/toc+1；反证 6/6、26/26 全抓。
+- 端到端：可读 0→1；wyshu 分类页 3/4 换 UA 可开（索引 4/8、299 本后 6s 到点，仍不完整）。
+- ship 41m30s 静态+真机全绿，**[3/4] SSH 同步失败 → 未部署**（线上 6adaf5a）；`0cbc162` 已提交并 push。
+  日报 `docs/search-review/2026-12-21.md`；MEMORY.md 超限已精简重写（21k→10.7k）。
