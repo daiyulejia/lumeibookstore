@@ -189,19 +189,57 @@ def main() -> int:
               f"calls={n5['calls']}")
 
         # ----------------------------------------------------------
-        print("\n—— ⑥ 反向：4xx 立刻放弃（重试只会更糟）——")
+        print("\n—— ⑥ 403：先换一次移动 UA 再判死（且只换一次）——")
+        # 2026-12-21 实测：mele6 章节页 / wyshu 分类页对桌面 UA 回 403「访问受限」，
+        # 同一秒换 iPhone UA 就 200。只补某个来源会漏掉其它入口 —— 修在 fetch_text。
 
-        def forbidden(request, n):
-            return httpx.Response(403, text="no", request=request)
+        def ua_gate(request, n):
+            ua = request.headers.get("user-agent", "")
+            if "iPhone" in ua:
+                return httpx.Response(200, text="移动页正文", request=request)
+            return httpx.Response(403, text="访问受限", request=request)
 
-        n6 = _install(forbidden)
+        n6 = _install(ua_gate)
         U.cooldown_clear()
+        got6 = ""
+        try:
+            got6 = U.fetch_text("http://ua-gate.invalid/f", retries=3)
+        except Exception:  # noqa: BLE001
+            got6 = ""
+        check("★ 桌面 UA 403 → 换移动 UA 成功拿到正文",
+              got6 == "移动页正文" and n6["calls"] == 2,
+              f"calls={n6['calls']} text={got6[:20]!r}")
+
+        def always403(request, n):
+            return httpx.Response(403, text="访问受限", request=request)
+
+        n6b = _install(always403)
+        U.cooldown_clear()
+        err6b = None
         try:
             U.fetch_text("http://deny.invalid/e", retries=3)
+        except Exception as e:  # noqa: BLE001
+            err6b = e
+        check("★ 两次 403 就停手（不是无限重试）",
+              n6b["calls"] == 2 and err6b is not None,
+              f"calls={n6b['calls']} err={type(err6b).__name__ if err6b else '-'}")
+        check("最终报错仍是 403（换 UA 不吞掉原判据）",
+              "403" in str(err6b), str(err6b))
+
+        # ----------------------------------------------------------
+        print("\n—— ⑥b 反向：其它 4xx 仍立刻放弃（不换 UA）——")
+
+        def not_found(request, n):
+            return httpx.Response(404, text="no", request=request)
+
+        n6c = _install(not_found)
+        U.cooldown_clear()
+        try:
+            U.fetch_text("http://gone.invalid/g", retries=3)
         except Exception:  # noqa: BLE001
             pass
-        check("403 只发一枪（4xx 不重试）", n6["calls"] == 1,
-              f"实际发了 {n6['calls']} 个")
+        check("404 只发一枪（4xx 不重试）", n6c["calls"] == 1,
+              f"实际发了 {n6c['calls']} 个")
         # ----------------------------------------------------------
         print("\n—— ⑦ 闸门装在所有入口上：任何 mark_blocked 都必须说「为什么」——")
         # 今天为《人类简史》那笔冷却翻日志，只看到「域名 X 进入冷却 90s」，

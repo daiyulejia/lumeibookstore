@@ -272,6 +272,16 @@ def main() -> int:
     check("指向别的章（`/3_3316/817774.html`）→ 返回 None",
           W.reading_next_url(CHAP.replace("817762_1.html", "817774.html"), CHAP_URL) is None)
 
+    print("── D2：没有 JS 变量、只用锚点声明续页（mele6 移动页 2026-12-21）──")
+    _anc = '<html><body><a rel="next" href="https://www.zxs8.net/3_3316/817762_1.html">下一页</a></body></html>'
+    check("锚点声明同章续页 → 认出来",
+          W.reading_next_url(_anc, CHAP_URL) == CHAP2_URL,
+          str(W.reading_next_url(_anc, CHAP_URL)))
+    check("锚点指向下一章 → 不给（只认本章 `_N` 变体）",
+          W.reading_next_url(_anc.replace("817762_1.html", "817774.html"), CHAP_URL) is None)
+    check("锚点指向自己 / 上一页 → 不给",
+          W.reading_next_url(_anc.replace("817762_1.html", "817762.html"), CHAP2_URL) is None)
+
     print("\n== E. 「生僻字顶替常用字」反爬（的 → 葶）==")
     check("`密闭葶肮脏`（一段里出现 3 次）→ 全部还原成「的」",
           deobfuscate("密闭葶肮脏塑料袋里，装着葶东西和葶味道")

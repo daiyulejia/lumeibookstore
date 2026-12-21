@@ -153,6 +153,8 @@ _HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 #   旧写法 `^(.*?)(\.html?)$` 从第 2 页 `817762_1.html` 出发会生成
 #   `817762_1_2.html`，而页面上声明的真实续页是 `817762_2.html` —— 永远对不上。
 _PAGE_SUFFIX_RE = re.compile(r"^(.*?)(?:_(\d+))?(\.[a-z]+)$", re.I)
+#: 锚点里声明的 href（有的站不用 JS，直接 `<a rel="next" href="…_2.html">下一页</a>`）
+_ANCHOR_HREF_RE = re.compile(r"""<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["']""", re.I)
 
 
 def _b64_text(s: str) -> Optional[str]:
@@ -276,6 +278,13 @@ def reading_next_url(html: str, base_url: str) -> Optional[str]:
         if v:
             want[v.rstrip("/")] = v
     for raw in [v for _n, v in _JS_VAR_RE.findall(html or "")]:
+        u = urljoin(base_url, raw.strip()).split("#")[0].rstrip("/")
+        if u in want:
+            return want[u]
+    # 有的站不用 JS 变量，直接写锚点（2026-12-21 mele6 移动页实测：
+    # `<a rel="next" href="/94_94155/33244957_2.html">下一页</a>`）。
+    # 仍然只认「本章地址的 `_N` 变体」→ 指向下一章的锚点（别的文件名）不会命中。
+    for raw in _ANCHOR_HREF_RE.findall(html or ""):
         u = urljoin(base_url, raw.strip()).split("#")[0].rstrip("/")
         if u in want:
             return want[u]

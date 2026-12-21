@@ -23,6 +23,13 @@ UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
+# 桌面 UA 被「选择性」挡掉时的退路（2026-12-21）。
+# 实测同一秒、同一地址：`www.mele6.net` 章节页与 `www.wyshu.com` 分类页
+# 对上面的 Windows Chrome UA 回 403「访问受限」，换 iPhone Safari UA 回 200
+# 且内容完整；不是频率问题（交替请求结果恒定）也不是防盗链（带 Referer 仍 403）。
+# 很多站的 WAF/反爬只拦桌面 UA，移动页反而给全量正文。
+MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
 DEFAULT_HEADERS = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -354,6 +361,8 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
     last_err: Optional[Exception] = None
     # 本请求是否已经因为证书问题降级过一次（见 _cert_error / _TLS_STRICT）
     relaxed = False
+    # 403 是否已经换过移动 UA 重试过一次（只换一次，不许变成无限重试）
+    mobile_tried = False
     attempt = 0
     while attempt <= retries:
         # ⚠ 冷却检查必须在**每一次尝试**之前，不能只在进函数时查一次。
@@ -386,16 +395,23 @@ def fetch_text(url: str, *, encoding: Optional[str] = None, retries: int | None 
             _throttle(url)
             kwargs: dict = {"timeout": timeout} if timeout is not None else {}
             cli = get_client(verify=relaxed)
+            req_headers = {"User-Agent": MOBILE_UA} if mobile_tried else None
             if data:
-                resp = cli.post(url, data=data, **kwargs)
+                resp = cli.post(url, data=data, headers=req_headers, **kwargs)
             else:
-                resp = cli.get(url, **kwargs)
+                resp = cli.get(url, headers=req_headers, **kwargs)
             code = resp.status_code
             if code == 200:
                 raw = resp.content
                 enc = encoding or _guess_encoding(resp, raw)
                 text = raw.decode(enc, errors="replace")
                 return (text, str(resp.url)) if with_url else text
+            # 403 先别判死刑：有些站只拦桌面 UA（见 MOBILE_UA 注释）。
+            # 换移动 UA 原样再请求一次；仍 403 就走原来的 4xx 立刻放弃。
+            if code == 403 and not mobile_tried:
+                mobile_tried = True
+                logger.info("403 换移动 UA 重试一次：%s", url)
+                continue
             if 400 <= code < 500 and code != 429:
                 raise _FatalHTTP(f"HTTP {code}")
             raise RuntimeError(f"HTTP {code}")

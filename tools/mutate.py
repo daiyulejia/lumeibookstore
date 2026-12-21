@@ -287,6 +287,19 @@ MUTATIONS: list[Mutation] = [
              "            if not key or key in seen:\n                break",
              "            if not key:\n                break",
              TOC_TEST),
+    # 2026-12-21：mele6 移动页用 `<a rel="next" href="…_2.html">下一页</a>` 声明续页
+    # （没有 JS 变量）→ 只认 JS 变量时每章只取到第 1/2 页，且静默。
+    Mutation("toc", "续页只认 JS 变量、不认锚点（锚点声明的站每章丢后半）",
+             WEB,
+             '    for raw in _ANCHOR_HREF_RE.findall(html or ""):\n'
+             '        u = urljoin(base_url, raw.strip()).split("#")[0].rstrip("/")\n'
+             "        if u in want:\n"
+             "            return want[u]",
+             '    for raw in []:\n'
+             '        u = urljoin(base_url, raw.strip()).split("#")[0].rstrip("/")\n'
+             "        if u in want:\n"
+             "            return want[u]",
+             TOC_TEST),
     Mutation("toc", "`_merge_paged` 撞页数上限也不标 pending（静默截断）",
              WEB,
              "    more = _next_page_url(cur_html, cur_base, org)\n"
@@ -3171,6 +3184,19 @@ MUTATIONS: list[Mutation] = [
              '    logger.info("域名 %s 进入冷却 %.0fs%s", host, seconds,\n'
              '                f"（{why}）" if why else "")',
              '    logger.info("域名 %s 进入冷却 %.0fs%s", host, seconds, "")',
+             FETCH_TEST),
+    # 2026-12-21：mele6 章节页 / wyshu 分类页对桌面 UA 回 403、对移动 UA 回 200。
+    # 修在 fetch_text（所有来源共用的入口），403 换一次移动 UA 再判死。
+    Mutation("抓取重试", "403 不换移动 UA（桌面 UA 被挡的站整章/整个索引读不到）",
+             UTILS,
+             "            if code == 403 and not mobile_tried:",
+             "            if False:",
+             FETCH_TEST),
+    Mutation("抓取重试", "换 UA 还是桌面 UA（换了等于没换）",
+             UTILS,
+             'MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'
+             ' AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"',
+             "MOBILE_UA = UA",
              FETCH_TEST),
     # 闸门装在**所有入口**上：只盯 fetch_text 那一处，另外两个调用点
     # （自有来源限速页 / xbqg5200 空壳页）照样能静默进冷却。
