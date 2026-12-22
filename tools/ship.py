@@ -290,6 +290,8 @@ STATIC_SUITES = [
     # 两个坑叠起来就是「冷门严肃文学永远搜不到」——不报错，只表现为书没有。
     # 见 tools/test_toc_anchor.py 的注释（含"猜你喜欢"误判的反证）。
     ("test_toc_anchor.py", "目录识别（slug 站 / 散文集）"),
+    # 3~7 章的短书目被两处「至少 8 条」挡死（2026-12-22 复盘《繁花》）。
+    ("test_short_toc.py", "短目录识别（3~7 章）"),
     # 正文选块（2026-12-20《追风筝的人》@kepub.net）：名字带 content 的
     # 211 字广告弹窗（mini-window-content）按「取最短」夺走 5109 字正文 →
     # 抽样判假 → 好书被写回 `book.unreadable` 且 fail_streak 上涨。

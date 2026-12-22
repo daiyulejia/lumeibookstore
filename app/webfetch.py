@@ -1372,6 +1372,39 @@ def _own_toc_block(html: str, base_url: str,
     return True
 
 
+# 短书目（3~7 章）算不算一个真目录 —— 全项目唯一判据（2026-12-22 复盘《繁花》）。
+#
+# 为什么需要它：塔读书页《繁花》只有 6 章（页面自己写着「目录（6章）」），
+# 而 `extract_toc` 的 `min_items=8` 与 `analyze` 的 `len(toc) >= 8` 两处
+# 各自把它挡在门外 → kind=chapter、toc=0 → 核实时报「这个地址不是目录页」。
+# 短篇 / 微小说 / 新开连载（3~7 章）在**所有**走通用目录抽取的站都会中招。
+#
+# 判据只认最硬的一条证据：标题里的章号从 1 开始**连续无缺**（1..N 全齐），
+# 且 N 在 3~7 之间。只认这种形态，宁可不认：
+#   · 只挂「最新章节」的页面首项不是第 1 章（或跨度远大于条数）→ 不认
+#   · 混进来的「免费阅读 / 开始阅读」按钮不是章节 → 不进入返回的列表
+SHORT_TOC_MIN = 3
+SHORT_TOC_MAX = 7
+
+
+def short_toc_clean(chapters: list[dict]) -> Optional[list[dict]]:
+    """3~7 章、章号恰好 1..N 连续 → 返回只含这些章节的列表；否则 None。"""
+    n = len(chapters)
+    if n < SHORT_TOC_MIN or n > SHORT_TOC_MAX:
+        return None
+    numbered = []
+    for c in chapters:
+        k = _chapter_num_of(str(c.get("title") or ""))
+        if k is not None:
+            numbered.append((k, c))
+    if len(numbered) < SHORT_TOC_MIN:
+        return None
+    nums = sorted(k for k, _ in numbered)
+    if nums != list(range(1, len(numbered) + 1)):
+        return None
+    return [c for _, c in sorted(numbered, key=lambda x: x[0])]
+
+
 def extract_toc(
     html: str,
     base_url: str,
@@ -1413,11 +1446,21 @@ def extract_toc(
     cands: list[tuple[float, int, str, list[dict], float]] = []
     _prefix = _book_prefix(urlparse(base_url).path)
     for tpl, items in groups.items():
-        if len(items) < min_items:
+        if len(items) < 3:
             continue
         chapters = _build_chapters(items)
-        if len(chapters) < min_items:
+        if len(chapters) < 3:
             continue
+        # 短书目（3~7 章）：不适用「至少 min_items 条」的总量门槛，但必须
+        # 章号 1..N 连续无缺（唯一判据 `short_toc_clean`）；顺便把混在同一个
+        # URL 模板组里的「免费阅读」按钮（不是章节）清掉。
+        _short = short_toc_clean(chapters)
+        if len(chapters) < min_items:
+            if _short is None:
+                continue
+            chapters = _short
+        elif _short is not None:
+            chapters = _short
         q, _why = toc_quality(chapters)
         if q < 0.55 and _looks_like_toc_block(doc, base_url, chapters):
             # 标题不含「第N章」（散文集 / 严肃文学），但页面自己写着「章节列表」、
@@ -2114,7 +2157,7 @@ def analyze(url: str, *, log: Optional[Callable[..., None]] = None,
             "note": "影视站，不是小说站", "size": len(html),
         }
 
-    if len(toc) >= 8:
+    if len(toc) >= 8 or short_toc_clean(toc) is not None:
         quality, why = toc_quality(toc)
         tpl = toc[0].get("_tpl", "") if toc else ""
         if quality >= 0.55:

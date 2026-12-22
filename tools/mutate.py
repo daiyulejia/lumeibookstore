@@ -142,6 +142,8 @@ WIKISOURCE = ROOT / "app" / "sources" / "wikisource.py"
 RECALL_TEST = ROOT / "tools" / "test_search_recall.py"
 # 目录识别：slug 章节 id / 散文集目录（tools/test_toc_anchor.py）
 TOC_ANCHOR_TEST = ROOT / "tools" / "test_toc_anchor.py"
+# 3~7 章短书目（tools/test_short_toc.py）—— 2026-12-22 复盘《繁花》。
+SHORT_TOC_TEST = ROOT / "tools" / "test_short_toc.py"
 DISCOVERY = ROOT / "app" / "discovery.py"
 # 自有来源（学到的模板 → 真的能搜出书）
 REGISTRY_SOURCE = ROOT / "app" / "sources" / "registry_source.py"
@@ -3580,6 +3582,41 @@ MUTATIONS: list[Mutation] = [
              "    if not low:\n"
              "        return \"\"",
              PICK_TEST),
+
+    # ---- 3~7 章的短书目被两处「至少 8 条」挡死（2026-12-22 复盘《繁花》）----
+    # 现场：塔读《繁花》6 章页 → kind=chapter toc=0 → verify.fail「不是目录页」。
+    Mutation("短目录", "短目录下限改回 8（3~7 章短书全被拒）",
+             WEB,
+             "SHORT_TOC_MIN = 3",
+             "SHORT_TOC_MIN = 8",
+             SHORT_TOC_TEST),
+    Mutation("短目录", "章号只要有就不查连续（残目录/重复章号混进来）",
+             WEB,
+             "    if nums != list(range(1, len(numbered) + 1)):",
+             "    if not nums:",
+             SHORT_TOC_TEST),
+    Mutation("短目录", "短目录不清理伪条目（「免费阅读」按钮混进章节表）",
+             WEB,
+             "    return [c for _, c in sorted(numbered, key=lambda x: x[0])]",
+             "    return list(chapters)",
+             SHORT_TOC_TEST),
+    Mutation("短目录", "extract_toc 仍按「至少 min_items 条」硬门槛（短书 0 章）",
+             WEB,
+             "        _short = short_toc_clean(chapters)\n"
+             "        if len(chapters) < min_items:\n"
+             "            if _short is None:\n"
+             "                continue\n"
+             "            chapters = _short\n"
+             "        elif _short is not None:\n"
+             "            chapters = _short",
+             "        if len(chapters) < min_items:\n"
+             "            continue",
+             SHORT_TOC_TEST),
+    Mutation("短目录", "analyze 第二道门仍写死 len(toc) >= 8（前面放行也白搭）",
+             WEB,
+             "    if len(toc) >= 8 or short_toc_clean(toc) is not None:",
+             "    if len(toc) >= 8:",
+             SHORT_TOC_TEST),
 ]
 
 
