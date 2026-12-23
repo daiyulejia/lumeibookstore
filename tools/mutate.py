@@ -3617,6 +3617,51 @@ MUTATIONS: list[Mutation] = [
              "    if len(toc) >= 8 or short_toc_clean(toc) is not None:",
              "    if len(toc) >= 8:",
              SHORT_TOC_TEST),
+
+    # ---- 长目录里的「书名 / 免费阅读」按钮伪条目（2026-12-23 塔读长书 394→393）----
+    Mutation("长目录", "extract_toc 不调 _drop_toc_buttons（长书伪条目照留）",
+             WEB,
+             "        chapters = _drop_toc_buttons(chapters, _book_keys)",
+             "        pass",
+             SHORT_TOC_TEST),
+    Mutation("长目录", "不看「这一组本来像不像目录」就剔（无章号组里的同名条目也被删）",
+             WEB,
+             "    if numbered < max(3, len(chapters) // 2):\n"
+             "        return chapters",
+             "    if False:\n"
+             "        return chapters",
+             SHORT_TOC_TEST),
+    Mutation("长目录", "只认导航词不认书名（书页主链接「书名」留下当第 1 章）",
+             WEB,
+             "        if _chapter_num_of(raw) is None:\n"
+             "            if _is_nav_title(raw) or _title_key(raw) in book_keys:\n"
+             "                continue",
+             "        if _chapter_num_of(raw) is None:\n"
+             "            if _is_nav_title(raw):\n"
+             "                continue",
+             SHORT_TOC_TEST),
+    Mutation("长目录", "书名只读 og meta 不读 <title> 首段（无 meta 的站漏剔）",
+             WEB,
+             "    m = _TITLE_RE.search(_prep(html))\n"
+             "    if m:\n"
+             "        head = re.split(r\"[_\\-|—]\", _text_of(m.group(1)))[0]\n"
+             "        if head:\n"
+             "            keys.add(_title_key(head))",
+             "    pass",
+             SHORT_TOC_TEST),
+    Mutation("长目录", "_build_chapters 不记原始锚文本（导航词洗完变成空串认不出）",
+             WEB,
+             "        raw = re.sub(r\"\\s+\", \" \", (txt or \"\").strip())",
+             "        raw = title",
+             SHORT_TOC_TEST),
+    Mutation("长目录", "extract_toc 返回前不 pop 内部标记 _raw（泄漏给下游）",
+             WEB,
+             "        c[\"index\"] = i\n"
+             "        c[\"_tpl\"] = tpl\n"
+             "        c.pop(\"_raw\", None)",
+             "        c[\"index\"] = i\n"
+             "        c[\"_tpl\"] = tpl",
+             SHORT_TOC_TEST),
 ]
 
 

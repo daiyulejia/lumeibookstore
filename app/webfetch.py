@@ -1372,6 +1372,60 @@ def _own_toc_block(html: str, base_url: str,
     return True
 
 
+def _title_key(s: str) -> str:
+    """书名/按钮文案比对用的归一化（去空白标点、转小写）。"""
+    return re.sub(r"[\s《》「」『』\"'“”‘’·•:：,，。.!！?？_\-—|/\\()（）\[\]【】]+",
+                  "", s or "").lower()
+
+
+def _page_book_keys(html: str) -> set[str]:
+    """页面自己声明的书名（归一化后）—— 认「目录里的书名链接」按钮用。"""
+    keys: set[str] = set()
+    for prop in ("og:novel:book_name", "og:novel:novel_name", "og:title",
+                 "book_name"):
+        v = _meta_content(html, prop)
+        if v:
+            keys.add(_title_key(v))
+    m = _TITLE_RE.search(_prep(html))
+    if m:
+        head = re.split(r"[_\-|—]", _text_of(m.group(1)))[0]
+        if head:
+            keys.add(_title_key(head))
+    keys.discard("")
+    return keys
+
+
+def _drop_toc_buttons(chapters: list[dict], book_keys: set[str]) -> list[dict]:
+    """长目录里混进来的「书名 / 免费阅读」按钮伪条目 —— 剔掉。
+
+    现场（2026-12-23 塔读长书 `www.tadu.com/book/408691/`，394 条实为 393）：
+    详情页顶上「免费阅读」按钮和书名链接都指向
+    `/book/<id>/1/?isfirstpart=true`，`_template` 忽略 query 把它和章节
+    `/book/<id>/<章id>/` 分进同一组。长目录（≥8 条）没走短目录那条清洗，
+    于是第 1 条成了「章节」——标题是书名、地址开出来是书页不是正文，
+    后面所有章号都错位 1；《快穿·繁花》322 条同理。
+
+    只剔**没有章号**且（标题是纯导航词 或 标题就是本页书名）的条目，
+    并且要求这一组本身已经是一份像样的目录（≥8 条里至少一半带章号）——
+    宁可不剔：真正的「上架公告 / 番外」不是导航词也不是书名，留着。
+    """
+    if len(chapters) < 8:
+        return chapters
+    numbered = sum(1 for c in chapters
+                   if _chapter_num_of(str(c.get("_raw") or c.get("title") or ""))
+                   is not None)
+    if numbered < max(3, len(chapters) // 2):
+        return chapters
+    kept: list[dict] = []
+    for c in chapters:
+        raw = str(c.get("_raw") or c.get("title") or "")
+        if _chapter_num_of(raw) is None:
+            if _is_nav_title(raw) or _title_key(raw) in book_keys:
+                continue
+        kept.append(c)
+    return kept if len(kept) >= 3 else chapters
+
+
 # 短书目（3~7 章）算不算一个真目录 —— 全项目唯一判据（2026-12-22 复盘《繁花》）。
 #
 # 为什么需要它：塔读书页《繁花》只有 6 章（页面自己写着「目录（6章）」），
@@ -1445,12 +1499,14 @@ def extract_toc(
 
     cands: list[tuple[float, int, str, list[dict], float]] = []
     _prefix = _book_prefix(urlparse(base_url).path)
+    _book_keys = _page_book_keys(html)
     for tpl, items in groups.items():
         if len(items) < 3:
             continue
         chapters = _build_chapters(items)
         if len(chapters) < 3:
             continue
+        chapters = _drop_toc_buttons(chapters, _book_keys)
         # 短书目（3~7 章）：不适用「至少 min_items 条」的总量门槛，但必须
         # 章号 1..N 连续无缺（唯一判据 `short_toc_clean`）；顺便把混在同一个
         # URL 模板组里的「免费阅读」按钮（不是章节）清掉。
@@ -1516,6 +1572,7 @@ def extract_toc(
     for i, c in enumerate(chapters, 1):
         c["index"] = i
         c["_tpl"] = tpl
+        c.pop("_raw", None)
     return chapters
 
 
@@ -1560,17 +1617,21 @@ def _build_chapters(items: list[tuple[str, str]]) -> list[dict]:
     chapters: list[dict] = []
     for url, txt in items:
         title = _clean_chapter_title(txt)
+        # 「清洗前的原始锚文本」：`_clean_chapter_title` 会把整条就是「免费阅读」的
+        # 按钮文案洗成空串，之后再也认不出它是导航词 —— 留给 `_drop_toc_buttons`。
+        raw = re.sub(r"\s+", " ", (txt or "").strip())
         if url in seen:
             # 同一个地址出现两次时**留下标题更好的那条**。
             # 实测 zxs8 的目录页：第一条是「开始阅读」按钮（href 指向第 1 章），
             # 而第 1 章自己那条在 onclick 里、标题是真的「第1章 喵」。
             # 谁先谁后取决于链接在页面里的位置，不能靠"先到先得"。
             i = seen[url]
-            if _is_nav_title(chapters[i]["title"]) and not _is_nav_title(title):
+            if _is_nav_title(chapters[i]["_raw"]) and not _is_nav_title(raw):
                 chapters[i]["title"] = title
+                chapters[i]["_raw"] = raw
             continue
         seen[url] = len(chapters)
-        chapters.append({"url": url, "title": title})
+        chapters.append({"url": url, "title": title, "_raw": raw})
 
     # 没有任何可用的数字列时，退回「看标题里的第N章是不是递减」
     if not ordered_by_key:
@@ -2167,6 +2228,7 @@ def analyze(url: str, *, log: Optional[Callable[..., None]] = None,
                 c.pop("_tpl", None)
                 c.pop("_anchor", None)   # 判目录用的中间标记，别带出去
                 c.pop("_own", None)
+                c.pop("_raw", None)
             # 目录"看起来不完整"时要**如实说出来**（见 toc_completeness）：
             # 否则界面把「12 章」当全书，用户下完才发现只有零头 —— 那比搜不到更坏。
             partial, chapter_note = toc_completeness(toc, html)

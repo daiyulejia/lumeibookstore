@@ -138,11 +138,89 @@ try:
 finally:
     W.fetch_text = _orig_fetch
 
+print("— 长目录里的「书名 / 免费阅读」按钮伪条目（2026-12-23 塔读长书）—")
+# 照抄塔读长书实测：详情页顶上的书名链接/免费阅读按钮都指向
+# `/book/<id>/1/?isfirstpart=true`，被 `_template`（忽略 query）和章节分进同一组
+LONG_MIX = (
+    '<html><head><title>某书_作者的小说_某书免费阅读_塔读免费小说</title>'
+    '<meta property="og:novel:book_name" content="某书"></head><body>'
+    + '<a href="https://www.tadu.com/book/408691/1/?isfirstpart=true" class="bkNm">某书</a>\n'
+    + '<a href="https://www.tadu.com/book/408691/1/?isfirstpart=true" class="read">免费阅读</a>\n'
+    + "".join(
+        f'<a href="https://www.tadu.com/book/408691/{25336980 + i}/">'
+        f'第{i}章 标题{i}</a>\n' for i in range(1, 13))
+    + "</body></html>"
+)
+_l = W.extract_toc(LONG_MIX, "https://www.tadu.com/book/408691/")
+ok("12 章长目录：混进来的书名链接/免费阅读按钮被剔掉",
+   len(_l) == 12, f"len={len(_l)} titles={[c['title'] for c in _l[:3]]}")
+ok("第 1 条就是真的第 1 章（不是书页按钮）",
+   bool(_l) and _l[0]["title"] == "第1章 标题1"
+   and "isfirstpart" not in _l[0]["url"],
+   f"first={_l[0] if _l else None}")
+ok("内部标记 _raw 不外泄", all("_raw" not in c for c in _l))
+
+# 章号不完整（「第43 小姑娘」少个「章」+ 真实的「上架公告」）也要能剔伪条目，
+# 但**不能**顺手剔掉不带章号的真实条目
+LONG_GAP = _page(
+    [("https://www.tadu.com/book/1051643/1/?isfirstpart=true", "虞运")]
+    + [(f"https://www.tadu.com/book/1051643/{102579638 + i}/",
+        f"第{i}章 题{i}" if i != 2 else "第2 题二") for i in range(1, 11)]
+    + [("https://www.tadu.com/book/1051643/102579999/", "上架公告"),
+       ("https://www.tadu.com/book/1051643/102579998/", "番外 后记")],
+).replace("<title>某书</title>",
+          '<title>虞运_某作者的小说</title>'
+          '<meta property="og:novel:book_name" content="虞运">')
+_lg = W.extract_toc(LONG_GAP, "https://www.tadu.com/book/1051643/")
+ok("章号写法不齐（缺「章」字）仍剔掉书名伪条目",
+   all(c["title"] != "虞运" for c in _lg), str([c["title"] for c in _lg[:3]]))
+ok("真实的「上架公告 / 番外」不是导航词也不是书名 → 保留",
+   any(c["title"] == "上架公告" for c in _lg) and any(c["title"] == "番外 后记" for c in _lg),
+   str([c["title"] for c in _lg]))
+
+# 书名只能从 <title> 首段拿到时（没有 og meta）也要剔
+LONG_TITLE_ONLY = (
+    '<html><head><title>星河旧梦_某人_星河旧梦最新章节</title></head><body>'
+    + '<a href="https://x.test/book/7/1/?from=btn">星河旧梦</a>\n'
+    + "".join(f'<a href="https://x.test/book/7/{100 + i}/">第{i}章 题</a>\n'
+              for i in range(1, 10))
+    + "</body></html>"
+)
+_lt = W.extract_toc(LONG_TITLE_ONLY, "https://x.test/book/7/")
+ok("无 og meta 时按 <title> 首段认书名，伪条目仍被剔",
+   len(_lt) == 9 and all(c["title"] != "星河旧梦" for c in _lt),
+   f"len={len(_lt)}")
+
+# 只有「免费阅读」按钮（地址与章节不同、锚文本是纯导航词）—— 靠 _raw 认出它是导航词
+NAV_ONLY = _page(
+    [("https://x.test/book/9/1/?btn=read", "免费阅读")]
+    + [(f"https://x.test/book/9/{300 + i}/", f"第{i}章 题") for i in range(1, 11)]
+)
+_no = W.extract_toc(NAV_ONLY, "https://x.test/book/9/")
+ok("只有「免费阅读」按钮（独立地址）也被剔掉",
+   len(_no) == 10 and all(c["title"] != "免费阅读" for c in _no),
+   f"len={len(_no)}")
+
+# 反向：一组几乎全是无章号推荐链接时，不按「书中同名」乱剔
+NO_CHAIN = _page(
+    [("https://x.test/book/8/1/", "星河旧梦")]
+    + [(f"https://x.test/book/8/{200 + i}/", f"推荐作品 {i}") for i in range(1, 10)]
+).replace("<title>某书</title>",
+          '<title>星河旧梦_某作者</title>'
+          '<meta property="og:novel:book_name" content="星河旧梦">')
+_nc = W.extract_toc(NO_CHAIN, "https://x.test/book/8/")
+ok("反向：整组都没有章号（不是真目录）→ 不拿「书名相同」乱剔",
+   any(c["title"] == "星河旧梦" for c in _nc), str([c["title"] for c in _nc[:3]]))
+
 print("— 结构性闸门：判据只许一份（别再手写第二道 len>=8）—")
 import inspect  # noqa: E402
 _src_ext = inspect.getsource(W.extract_toc)
 _src_ana = inspect.getsource(W.analyze)
 ok("extract_toc 调 short_toc_clean", "short_toc_clean(" in _src_ext)
+ok("extract_toc 调 _drop_toc_buttons（长目录同一个入口，别另写一份）",
+   "chapters = _drop_toc_buttons(chapters, _book_keys)" in _src_ext)
+ok("extract_toc 返回前 pop 掉内部标记 _raw",
+   'c.pop("_raw", None)' in _src_ext)
 ok("analyze 的门口认 short_toc_clean(toc)",
    "short_toc_clean(toc)" in _src_ana, _src_ana[:_src_ana.find("quality")][-160:])
 ok("analyze 不再有孤零零的 `if len(toc) >= 8:` 硬门槛",
