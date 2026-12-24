@@ -79,8 +79,11 @@
 - **「同名取最短」选正文 = 被小广告块截胡**（12-20 kepub `mini-window-content` 211 字 vs `content` 5109 字）：
   `_choose_content_block` 按密度分（字数−30×链接），差 ≤10% 才取最内层；非命中名块互不包含且 >2 倍才密度兜底。
 - **短书目 3~7 章也要认成目录**（12-22《繁花》）：`extract_toc` 的 `min_items=8` 与 `analyze` 的
-  `len(toc)>=8` 是两处同样硬的门 → 收敛到 `short_toc_clean()`（章号 1..N 连续无缺）一份；
-  塔读章节页是登录墙（可见 644 字无正文），可搜源仍可能只搜不可读。
+  `len(toc)>=8` 是两处同样硬的门 → 收敛到 `short_toc_clean()`（章号 1..N 连续无缺）一份。
+- **整站只搜不可读 → 站级退池 7 天**（12-24 塔读）：`is_searchable` 认 `site_content_gated`；
+  `note_sample_unreadable` 按 URL 去重、3 本不同书 `sample_ok=False` → `site.gated`（可读即清零、
+  `site.ungated`、到期自动回池）；engine 三个抽样落点统一 `note_sample_outcome`；
+  书账 `known_book` 看不见塔读这类搜出来、从未进库的书页。无结论/本地冷却不记站账。
 - 收手判据含另一线程产出（12-17）与源预算让路（11-25 `not _wait_honored`）；`streamed/kept` 双门槛老账未动。
 - **目录清洗按列表长度分了岔**（12-23 塔读长书 394→393）：同模板组里「书名/免费阅读」按钮
   （`/book/<id>/1/?isfirstpart=true`）在长书混成第 1 章；`_build_chapters` 留 `_raw` 原始锚文本

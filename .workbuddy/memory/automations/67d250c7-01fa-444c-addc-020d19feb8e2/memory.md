@@ -936,3 +936,15 @@
   **[3/4] SSH 同步失败 → 未部署**（线上仍 6adaf5a）；commit 后 push GitHub。
 - 日报 `docs/search-review/2026-12-23.md`。欠账：① 实例 42 天不可达+SSH 拒，恢复后核 md5 补 ship；
   ② 塔读整站正文登录墙无「整站只搜不可读→退池」判据；③ 2 章以下超短书不认；④ 老账不变。
+
+## 2026-12-24（第五十二跑）
+- 线上第 43 天不可达（curl timeout、SSH 指纹变/公钥拒）→ 写「没有数据可判」；本地 search.start=0
+  → 无真实新案例，known-missing 不新增。8123 探针 24 本：可读 21，3 本 0 可读为已知账（置身事内/我们仨/繁花）。
+- 主线（12-23 欠账②）：塔读整站正文登录墙无站级退池判据。修：registry 站级正文不可读账
+  （按 URL 去重、3 本不同书、7 天窗口 → `site.gated` 退池 7 天自动回池；`note_sample_readable`
+  清零+`site.ungated`）；`is_searchable` 认 `site_content_gated`；engine 三落点统一 `note_sample_outcome`。
+- 判据 test_content_gate.py 36 项进 STATIC；mutate「整站不可读」8/8 全抓；重锚 3 条旧 is_searchable 靶点。
+- 隔离库 8124 e2e：繁花/全职/虞运 → 3 本触发 site.gated、源池 10→9、tadu searchable=false。
+- ship 41m01s 静态 52 + 真机 24 + 全量反证全绿；[3/4] SSH 同步失败（host key changed/publickey）→ 未部署
+  （线上仍 6adaf5a）；代码 commit a497407，日报/记忆随后提交并 push。欠账：实例恢复后核 md5 补 ship；
+  tadu 7 天后回池需复核再退池；老账不变。
