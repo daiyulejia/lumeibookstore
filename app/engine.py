@@ -92,6 +92,29 @@ def note_unreadable_book(r: "BookResult") -> bool:
     return True
 
 
+def note_sample_outcome(r: "BookResult") -> None:
+    """抽样出了结论 → 同时记**书**（库里的地址）和**站**（按域名）两本账。
+
+    为什么站账不能并进书账（2026-12-24《繁花》@tadu）：塔读是站内可搜源，
+    搜出来的书页**从未被联网收录进 `registry["books"]`** —— `note_unreadable_book`
+    在 `known_book()` 就走不动了。于是「整站每本正文都读不了」在书账上
+    一笔都没有，`is_searchable` 永远放它进池。站账按域名累计**不同的书**：
+      · `sample_ok is True` → 清零（这站有书真能读）；
+      · `sample_ok is False` 且非我们自己的保护（`probe_cooled` / 本地冷却）
+        → 记一本；连续 3 本 → 退池 7 天（见 registry.note_sample_unreadable）；
+      · `sample_ok is None`（无结论：超时/403/预算）→ **两边都不记**。
+    """
+    host = host_of(r.url or "")
+    if r.sample_ok is True:
+        from . import registry as _reg
+        _reg.note_sample_readable(host)
+    elif (r.sample_ok is False and not r.probe_cooled and host
+          and cooldown_left(r.url) <= 0):
+        from . import registry as _reg
+        _reg.note_sample_unreadable(host, r.url, why=r.sample_note or "")
+    note_unreadable_book(r)
+
+
 def _log_trip(name: str, seconds: float, why: str) -> None:
     """把「熔断了多久」写成一句人话。
 
@@ -2266,7 +2289,7 @@ class Engine:
                         r.sample_note = note_for_exception(e)
                         if r.sample_ok is None:
                             r.sample_inconclusive = True
-                        note_unreadable_book(r)
+                        note_sample_outcome(r)
                     if on_verified:
                         on_verified(r)
                     if r.sample_ok:
@@ -2329,7 +2352,7 @@ class Engine:
             if r.sample_ok is None:
                 r.sample_inconclusive = True
             r.sample_note = note_for_exception(e)
-            note_unreadable_book(r)
+            note_sample_outcome(r)
             return r
         if r.sample_cut:
             return r
@@ -2339,7 +2362,7 @@ class Engine:
             r.sample_inconclusive = True
         r.sample_chars = int(info.get("chars") or 0)
         r.sample_note = info.get("note", "") or ""
-        note_unreadable_book(r)
+        note_sample_outcome(r)
         return r
 
     # ==================================================================

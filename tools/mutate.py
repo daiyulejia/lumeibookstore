@@ -86,6 +86,9 @@ ENGINE = ROOT / "app" / "engine.py"
 WEBSEARCH = ROOT / "app" / "websearch.py"
 WEBSEARCH_TEST = ROOT / "tools" / "test_websearch.py"
 PARK_TEST = ROOT / "tools" / "test_search_park.py"
+# 整站只搜不可读 → 退池（tools/test_content_gate.py）—— 2026-12-24。
+# ⚠ 失败方式：只剩「候选=1 可读=0」这一种症状，塔读永远留在池里占名额。
+CGATE_TEST = ROOT / "tools" / "test_content_gate.py"
 SRCLEDGER_TEST = ROOT / "tools" / "test_registry_ledger.py"
 # 「推荐」独立 tab 的接线 —— 2026-10-15 纳入反证。
 # ⚠ 失败方式全是静默：导航少一格（手机进不去）、#view-ranks 丢失
@@ -943,9 +946,11 @@ MUTATIONS: list[Mutation] = [
     Mutation("registry", "『可搜源』的判据漏掉健康度（坏站又被算成资产）",
              REGISTRY,
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and is_healthy(site) and not search_parked(site))",
+             "            and is_healthy(site) and not search_parked(site)\n"
+             "            and not site_content_gated(site))",
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and not search_parked(site))",
+             "            and not search_parked(site)\n"
+             "            and not site_content_gated(site))",
              REGISTRY_TEST),
     Mutation("registry", "总览的『可搜源』不走统一判据（数模板不管健康，与列表对不上）",
              REGISTRY,
@@ -1851,9 +1856,11 @@ MUTATIONS: list[Mutation] = [
     Mutation("kwless", "`is_searchable` 不再校验模板能不能带关键词（库里假模板变回可搜）",
              REGISTRY,
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and is_healthy(site) and not search_parked(site))",
+             "            and is_healthy(site) and not search_parked(site)\n"
+             "            and not site_content_gated(site))",
              "    return (has_search_tpl(site) and is_healthy(site)\n"
-             "            and not search_parked(site))",
+             "            and not search_parked(site)\n"
+             "            and not site_content_gated(site))",
              REGISTRY_TEST),
     Mutation("kwless", "`note_search_tpl` 来者不拒（裸路径模板照样进库）",
              REGISTRY,
@@ -3292,9 +3299,11 @@ MUTATIONS: list[Mutation] = [
     Mutation("搜索停用", "停用判据拆掉（回到终身比值，死了的站永久占名额）",
              REGISTRY,
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and is_healthy(site) and not search_parked(site))",
+             "            and is_healthy(site) and not search_parked(site)\n"
+             "            and not site_content_gated(site))",
              "    return (has_search_tpl(site) and _tpl_can_search(site)\n"
-             "            and is_healthy(site))",
+             "            and is_healthy(site)\n"
+             "            and not site_content_gated(site))",
              PARK_TEST),
     Mutation("搜索停用", "同风暴不去重（一场风暴凑满 4 票，好站被秒停用）",
              REGISTRY,
@@ -3470,7 +3479,7 @@ MUTATIONS: list[Mutation] = [
     Mutation("正文回流", "抽样正常分支不回流（只有抛异常那条路写）",
              ENGINE,
              "        r.sample_note = info.get(\"note\", \"\") or \"\"\n"
-             "        note_unreadable_book(r)\n        return r",
+             "        note_sample_outcome(r)\n        return r",
              "        r.sample_note = info.get(\"note\", \"\") or \"\"\n"
              "        return r",
              SAMPLE_TEST),
@@ -3480,7 +3489,7 @@ MUTATIONS: list[Mutation] = [
              "            if r.sample_ok is None:\n"
              "                r.sample_inconclusive = True\n"
              "            r.sample_note = note_for_exception(e)\n"
-             "            note_unreadable_book(r)\n"
+             "            note_sample_outcome(r)\n"
              "            return r",
              "            r.sample_ok = info.get(\"ok\")\n"
              "            if r.sample_ok is None:\n"
@@ -3662,6 +3671,54 @@ MUTATIONS: list[Mutation] = [
              "        c[\"index\"] = i\n"
              "        c[\"_tpl\"] = tpl",
              SHORT_TOC_TEST),
+
+    # ---- 整站只搜不可读 → 退池（2026-12-24《繁花》@www.tadu.com）-------------
+    Mutation("整站不可读", "is_searchable 不认退池标记（退池了照样可搜）",
+             REGISTRY,
+             "            and not site_content_gated(site))",
+             "            )",
+             CGATE_TEST),
+    Mutation("整站不可读", "退池门槛被改小（判 1 本就退）",
+             REGISTRY,
+             "SITE_UNREAD_MAX = 3",
+             "SITE_UNREAD_MAX = 1",
+             CGATE_TEST),
+    Mutation("整站不可读", "同一本书反复判假也累加（按请求数不是按书数）",
+             REGISTRY,
+             "        if (cur.get(\"unread_url\") or \"\") == url:\n"
+             "            return unread_streak(cur, now)",
+             "        if False:\n"
+             "            return unread_streak(cur, now)",
+             CGATE_TEST),
+    Mutation("整站不可读", "窗口外的旧账继续累加（几个月前的判假仍算数）",
+             REGISTRY,
+             "    if at and now - at > SITE_UNREAD_WINDOW:\n"
+             "        return 0",
+             "    if False:\n"
+             "        return 0",
+             CGATE_TEST),
+    Mutation("整站不可读", "抽到可读不清零连续计数",
+             REGISTRY,
+             "        cur[\"unread_streak\"] = 0\n"
+             "        cur[\"unread_at\"] = 0",
+             "        cur[\"unread_at\"] = 0",
+             CGATE_TEST),
+    Mutation("整站不可读", "退池没有到期日（永久拉黑，不会自动回池）",
+             REGISTRY,
+             "    return now - at < SITE_UNREAD_COOLDOWN",
+             "    return at > 0",
+             CGATE_TEST),
+    Mutation("整站不可读", "引擎判假时不记站账（塔读你从未收录过书页，书账记不到）",
+             ENGINE,
+             "    elif (r.sample_ok is False and not r.probe_cooled and host\n"
+             "          and cooldown_left(r.url) <= 0):",
+             "    elif False:",
+             CGATE_TEST),
+    Mutation("整站不可读", "我们自己的探测冷却（probe_cooled）也记成站读不了",
+             ENGINE,
+             "    elif (r.sample_ok is False and not r.probe_cooled and host",
+             "    elif (r.sample_ok is False and host",
+             CGATE_TEST),
 ]
 
 

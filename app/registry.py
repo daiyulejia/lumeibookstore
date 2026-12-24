@@ -297,6 +297,125 @@ def note_search_bad(host: str, *, why: str = "") -> int:
                 pass
         return n
 
+
+# ---------------------------------------------------------------------------
+# 「整站只搜不可读」退池（2026-12-24）
+# ---------------------------------------------------------------------------
+# 为什么需要（不在 0 条名单里，在每一本的可读上）：
+#   `search_bad` 只数「站内搜索答不出」；另有一类站**搜得出来、目录也开
+#   得出来，但每一本正文都拿不到**。现场（2026-12-24《繁花》@本地 8123）：
+#   `verify.ok 源=registry 章=6` → `正文=验1/真0/假1(www.tadu.com:目录能
+#   打开，但正文抓不到)` → `候选=1 可读=0`。塔读章节页是登录墙；它在
+#   `is_searchable` 里只看「有模板 + 健康」，而「目录给得出来」让它的
+#   `ok` 一直涨 → 永远留在可搜池：每轮搜索都命中、占掉核实/抽样名额，
+#   还把「候选=1」撑成看起来"找到了"。用户读不到一个字。
+#
+# 判据口径（为什么这样定）：
+#   · **按站累计、按书去重**：同一本书反复判假只算 1 本（不是按请求数）；
+#   · 只在 `sample_ok is False`（抽样真的下了结论）时记 —— 超时、被拦、
+#     无结论是「我们没打开」，不是「站不给正文」（2026-12-18 三态教训）；
+#   · 连续 3 本**不同的书**都判假 → 退池 7 天，到期自动回池（不是永久拉黑）；
+#   · 中途任何一本抽到可读（`note_sample_readable`）→ 连续计数立刻清零。
+SITE_UNREAD_MAX = 3
+SITE_UNREAD_COOLDOWN = 7 * 86400
+SITE_UNREAD_WINDOW = 7 * 86400
+
+
+def site_content_gated(site: dict, now: Optional[int] = None) -> bool:
+    """这个站是不是因为「整站只搜不可读」被退池了（到期自动恢复）。"""
+    if not site:
+        return False
+    at = int(site.get("content_gated_at") or 0)
+    if at <= 0:
+        return False
+    if now is None:
+        now = _now()
+    return now - at < SITE_UNREAD_COOLDOWN
+
+
+def unread_streak(site: dict, now: Optional[int] = None) -> int:
+    """连续几本（去重后）判「正文读不了」；超过窗口自动从 0 起算。"""
+    if not site:
+        return 0
+    if now is None:
+        now = _now()
+    at = int(site.get("unread_at") or 0)
+    if at and now - at > SITE_UNREAD_WINDOW:
+        return 0
+    return int(site.get("unread_streak") or 0)
+
+
+def note_sample_readable(host: str) -> None:
+    """这个站有一本书正文真的抽到了 → 连续计数清零（已退池的也恢复）。"""
+    host = (host or "").strip().lower()
+    if not host:
+        return
+    with _lock:
+        db = _load()
+        cur = db["sites"].get(host)
+        if not cur:
+            return
+        was_gated = site_content_gated(cur)
+        was_n = int(cur.get("unread_streak") or 0)
+        if not was_gated and not was_n:
+            return
+        cur["unread_streak"] = 0
+        cur["unread_at"] = 0
+        cur["unread_url"] = ""
+        cur["content_gated_at"] = 0
+        cur["updated"] = _now()
+        global _dirty
+        _dirty = True
+        _maybe_save()
+        if was_gated:
+            try:
+                log_event(logger, "site.ungated", 域=host,
+                          名=cur.get("name") or host,
+                          说明="正文抽样又抽到可读，恢复可搜")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def note_sample_unreadable(host: str, url: str, *, why: str = "") -> int:
+    """记一本「这站搜出来了、目录开了、正文读不了」—— 返回连续本数。"""
+    host = (host or "").strip().lower()
+    url = (url or "").strip()
+    if not host or not url:
+        return 0
+    with _lock:
+        db = _load()
+        cur = db["sites"].setdefault(host, {})
+        now = _now()
+        was_gated = site_content_gated(cur, now)
+        # 同一本书反复判假只算 1 本：判据问的是「几本不同的书都读不了」，
+        # 不是「这个站被我们问了几次」。
+        if (cur.get("unread_url") or "") == url:
+            return unread_streak(cur, now)
+        n = unread_streak(cur, now) + 1
+        cur["unread_streak"] = n
+        cur["unread_at"] = now
+        cur["unread_url"] = url[:200]
+        if why:
+            cur["unread_why"] = why[:60]
+        cur["updated"] = now
+        global _dirty
+        _dirty = True
+        _maybe_save()
+        if n >= SITE_UNREAD_MAX and not was_gated:
+            cur["content_gated_at"] = now
+            cur["unread_streak"] = 0
+            cur["unread_url"] = ""
+            try:
+                log_event(logger, "site.gated", 域=host,
+                          名=cur.get("name") or host,
+                          连续=n, 原因=why or "-",
+                          冷却=f"{SITE_UNREAD_COOLDOWN // 86400}天",
+                          说明="整站只搜不可读（目录能开、正文抽不到）→ 退出可搜池，到期自动回池")
+            except Exception:  # noqa: BLE001
+                pass
+        return n
+
+
 # 写盘前的「缩水护栏」：盘上至少这么多条、且新内容不到原来一半时，先留一份备份。
 SHRINK_GUARD_MIN = 5
 SHRINK_GUARD_RATIO = 0.5
@@ -1986,9 +2105,14 @@ def is_searchable(site: dict) -> bool:
     这与上面那句不矛盾：`search_shape` 说的是"模板认不认词"，`search_bad`
     说的是"这个站还能不能在我们的 5 秒里开口" —— 403、连不上、8 秒才回，
     三种都在允许的模板下发生，`has_search_tpl` 一条都拦不住。
+
+    2026-12-24 再加一条：**整站只搜不可读的站退池**（`site_content_gated`）。
+    塔读那种「搜索/目录都正常、正文每本都登录墙」的站，`is_healthy` 的
+    成功计数反而被目录撑高 —— 只有抽样判假的站级账说得出它为什么该离开。
     """
     return (has_search_tpl(site) and _tpl_can_search(site)
-            and is_healthy(site) and not search_parked(site))
+            and is_healthy(site) and not search_parked(site)
+            and not site_content_gated(site))
 
 
 def _tpl_can_search(site: dict) -> bool:
@@ -2300,10 +2424,12 @@ def stats() -> dict:
         # ⚠ 判据走 `is_searchable()`，和 `/api/registry` 每项那个旗标**同一个函数**；
         #   两处各写一遍就会出现「总览说 3、列表数出 6」这种没法解释的差。
         searchable = sum(1 for s in s_all.values() if is_searchable(s))
+        gated = sum(1 for s in s_all.values() if site_content_gated(s))
         return {
             "sites": len(s_all),
             "sites_ok": s_ok,
             "sites_searchable": searchable,
+            "sites_content_gated": gated,
             "books": len(b_all),
             "books_ok": b_ok,
             "top_sites": [{"host": h, "books": n} for h, n in top],
