@@ -319,6 +319,43 @@ def note_search_bad(host: str, *, why: str = "") -> int:
 SITE_UNREAD_MAX = 3
 SITE_UNREAD_COOLDOWN = 7 * 86400
 SITE_UNREAD_WINDOW = 7 * 86400
+# 窗口内最多记多少个「判过假的 URL」。7 天里一个可搜源通常只会被翻到几十本；
+# 上限只是防止内存/盘上字段无限长（超限仍按最近 N 本判，不会清空计数）。
+SITE_UNREAD_KEEP = 50
+
+
+def _unread_recent(cur: dict, now: int) -> list[list]:
+    """7 天窗口内判过假的**不同书 URL**（[[url, at], ...]，按首次判假先后）。
+
+    为什么不只看 `unread_url` 这一个值（2026-12-25）：
+      昨天的判据写的是「同一个 URL 只算 1 本”，却只拿新 URL 跟**最后一本**
+      比。搜索是交错的：A 判假 → B 判假 → 再搜到 A，第三次与最后一本 B
+      不等，于是 A 被当成第 3 本不同的书 → 只有 2 本书的站也被退池。
+      契约是「3 本不同的书」，去重就必须记住窗口里**全部**见过的 URL。
+    旧库只有单值 `unread_url`：读进来当窗口内的第 1 本，下次写回新账时
+    自然迁移成列表，不用专门跑迁移脚本。
+    """
+    rec: list[list] = []
+    raw = cur.get("unread_urls")
+    if isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, (list, tuple)) and len(it) == 2:
+                u = str(it[0] or "")
+                try:
+                    t = int(it[1] or 0)
+                except (TypeError, ValueError):
+                    t = 0
+                if u and now - t <= SITE_UNREAD_WINDOW:
+                    rec.append([u, t])
+    old = str(cur.get("unread_url") or "")
+    try:
+        old_at = int(cur.get("unread_at") or 0)
+    except (TypeError, ValueError):
+        old_at = 0
+    if (old and now - old_at <= SITE_UNREAD_WINDOW
+            and all(u != old for u, _ in rec)):
+        rec.append([old, old_at])
+    return rec[-SITE_UNREAD_KEEP:]
 
 
 def site_content_gated(site: dict, now: Optional[int] = None) -> bool:
@@ -362,6 +399,7 @@ def note_sample_readable(host: str) -> None:
         cur["unread_streak"] = 0
         cur["unread_at"] = 0
         cur["unread_url"] = ""
+        cur["unread_urls"] = []
         cur["content_gated_at"] = 0
         cur["updated"] = _now()
         global _dirty
@@ -387,14 +425,18 @@ def note_sample_unreadable(host: str, url: str, *, why: str = "") -> int:
         cur = db["sites"].setdefault(host, {})
         now = _now()
         was_gated = site_content_gated(cur, now)
-        # 同一本书反复判假只算 1 本：判据问的是「几本不同的书都读不了」，
-        # 不是「这个站被我们问了几次」。
-        if (cur.get("unread_url") or "") == url:
+        # 同一本书反复判假只算 1 本，且必须看窗口里**所有**判过假的 URL ——
+        # 只跟最后一本比的话，A/B/A 交错会被当成 3 本不同书（见 _unread_recent）。
+        recent = _unread_recent(cur, now)
+        if any(u == url[:200] for u, _ in recent):
             return unread_streak(cur, now)
-        n = unread_streak(cur, now) + 1
+        recent.append([url[:200], now])
+        recent = recent[-SITE_UNREAD_KEEP:]
+        n = len(recent)
         cur["unread_streak"] = n
         cur["unread_at"] = now
         cur["unread_url"] = url[:200]
+        cur["unread_urls"] = recent
         if why:
             cur["unread_why"] = why[:60]
         cur["updated"] = now
@@ -405,6 +447,7 @@ def note_sample_unreadable(host: str, url: str, *, why: str = "") -> int:
             cur["content_gated_at"] = now
             cur["unread_streak"] = 0
             cur["unread_url"] = ""
+            cur["unread_urls"] = []
             try:
                 log_event(logger, "site.gated", 域=host,
                           名=cur.get("name") or host,

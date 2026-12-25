@@ -3685,10 +3685,28 @@ MUTATIONS: list[Mutation] = [
              CGATE_TEST),
     Mutation("整站不可读", "同一本书反复判假也累加（按请求数不是按书数）",
              REGISTRY,
-             "        if (cur.get(\"unread_url\") or \"\") == url:\n"
+             "        if any(u == url[:200] for u, _ in recent):\n"
              "            return unread_streak(cur, now)",
              "        if False:\n"
              "            return unread_streak(cur, now)",
+             CGATE_TEST),
+    Mutation("整站不可读", "去重只跟最后一本比（A,B,A 交错被当成 3 本不同书）",
+             REGISTRY,
+             "        if any(u == url[:200] for u, _ in recent):\n"
+             "            return unread_streak(cur, now)",
+             "        if recent and recent[-1][0] == url[:200]:\n"
+             "            return unread_streak(cur, now)",
+             CGATE_TEST),
+    Mutation("整站不可读", "窗口外判过假的 URL 不剔除（过期旧账仍占名额）",
+             REGISTRY,
+             "                if u and now - t <= SITE_UNREAD_WINDOW:",
+             "                if u:",
+             CGATE_TEST),
+    Mutation("整站不可读", "旧库单值 unread_url 不迁移（升级后计数倒退）",
+             REGISTRY,
+             "    if (old and now - old_at <= SITE_UNREAD_WINDOW\n"
+             "            and all(u != old for u, _ in rec)):",
+             "    if False:",
              CGATE_TEST),
     Mutation("整站不可读", "窗口外的旧账继续累加（几个月前的判假仍算数）",
              REGISTRY,

@@ -10,7 +10,7 @@
 
 本套盯六件事：
   1. 连续 **3 本不同的书** 判假才退池，第 2 本还留着；
-  2. 同一本书反复判假只算 1 本（不按请求数）；
+  2. 同一本书反复判假只算 1 本（不按请求数；**交错** A,B,A 也只算 2 本）；
   3. 退池后 `is_searchable` / `searchable_sites` / `stats` 三个消费方一起变；
   4. 中途抽到一本可读 → 连续计数清零；已退池的也能恢复；
   5. 7 天到期自动回池（不是永久拉黑），窗口外的旧账不续算；
@@ -128,6 +128,51 @@ def main() -> int:
         check("已退池再判假不重复打退池事件", len(events_of("site.gated")) == 1)
 
         # ---------------------------------------------------------------
+        print("\n—— 1b. 去重按窗口内**全部** URL：A,B,A 只算 2 本 ——")
+        # 昨天只记得「最后一本」：A 判假 → B 判假 → 又搜到 A，与最后一本 B
+        # 不等就被当成第 3 本不同书 → 只有两本书的站提前退池 7 天。
+        seed("gate-mix.com")
+        ma, mb, mc = (book("gate-mix.com", i) for i in (1, 2, 3))
+        R.note_sample_unreadable("gate-mix.com", ma, why="正文抓不到")
+        R.note_sample_unreadable("gate-mix.com", mb, why="正文抓不到")
+        n = R.note_sample_unreadable("gate-mix.com", ma, why="正文抓不到")
+        s = R.known_site("gate-mix.com")
+        check("A,B,A：仍算 2 本、未退池", n == 2 and R.unread_streak(s) == 2
+              and R.is_searchable(s) and not R.site_content_gated(s), f"n={n} streak={R.unread_streak(s)}")
+        n = R.note_sample_unreadable("gate-mix.com", mc, why="正文抓不到")
+        check("再补第 3 本不同书才退池",
+              n == 3 and R.site_content_gated(R.known_site("gate-mix.com")), str(n))
+
+        # 窗口外判过假的 URL 不占名额：A（8 天前）+ B（4 天前）后，再来一本
+        # 新的 C = B + C 共 2 本（过期 A 不续算），不是 3 本、也不该退池。
+        seed("gate-win.com")
+        wa, wb, wc, wd = (book("gate-win.com", i) for i in (1, 2, 3, 4))
+        R.note_sample_unreadable("gate-win.com", wa, why="正文抓不到")
+        advance(4 * 86400)
+        R.note_sample_unreadable("gate-win.com", wb, why="正文抓不到")
+        advance(4 * 86400)
+        n = R.note_sample_unreadable("gate-win.com", wc, why="正文抓不到")
+        s = R.known_site("gate-win.com")
+        check("窗口外旧 A 不占名额：B+C 只算 2 本、不误退池",
+              n == 2 and R.is_searchable(s) and not R.site_content_gated(s), str(n))
+        n = R.note_sample_unreadable("gate-win.com", wd, why="正文抓不到")
+        check("窗口内再满 3 本不同书 → 退池",
+              n == 3 and R.site_content_gated(R.known_site("gate-win.com")), str(n))
+
+        # 旧库只有单值 unread_url/unread_at/unread_streak（没有 unread_urls）：
+        # 读进来当已见的第 1 本，补新书 = 2 本；同一旧书再判假仍 = 2。
+        seed("gate-old.com")
+        oa, ob = book("gate-old.com", 1), book("gate-old.com", 2)
+        cur_old = R._load()["sites"]["gate-old.com"]
+        cur_old.update({"unread_streak": 1, "unread_at": R._now(),
+                        "unread_url": oa, "unread_urls": None})
+        n_new = R.note_sample_unreadable("gate-old.com", ob, why="正文抓不到")
+        n_same = R.note_sample_unreadable("gate-old.com", oa, why="正文抓不到")
+        check("旧单值账迁移：旧书仍算已见、补新书 = 2 本、旧书不再涨",
+              n_new == 2 and n_same == 2
+              and R.unread_streak(R.known_site("gate-old.com")) == 2, f"{n_new},{n_same}")
+
+        # ---------------------------------------------------------------
         print("\n—— 2. 抽到可读 → 计数清零 ——")
         seed("gate-b.com")
         R.note_sample_unreadable("gate-b.com", book("gate-b.com", 1))
@@ -177,8 +222,11 @@ def main() -> int:
         print("\n—— 5. 窗口外的旧账不续算 ——")
         seed("gate-d.com")
         R.note_sample_unreadable("gate-d.com", book("gate-d.com", 1))
+        R.note_sample_unreadable("gate-d.com", book("gate-d.com", 2))
         advance(R.SITE_UNREAD_WINDOW + 1)
-        n = R.note_sample_unreadable("gate-d.com", book("gate-d.com", 2))
+        check("窗口过期：读接口 unread_streak 自己回 0（不靠下一次判假）",
+              R.unread_streak(R.known_site("gate-d.com")) == 0)
+        n = R.note_sample_unreadable("gate-d.com", book("gate-d.com", 3))
         check("隔超 7 天后重新从 1 数", n == 1 and R.unread_streak(R.known_site("gate-d.com")) == 1, str(n))
 
         # ---------------------------------------------------------------
