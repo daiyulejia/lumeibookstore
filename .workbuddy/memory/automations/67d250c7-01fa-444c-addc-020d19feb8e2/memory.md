@@ -961,3 +961,21 @@
 - ship 41m51s 静态 58 + 真机 19 全绿；[3/4] SSH 同步失败 → 未部署（线上 6adaf5a）；commit fb62501
   代码已提交，日报/记忆随后 push。欠账：实例 44 天不可达（恢复后核 md5 补 ship，按 site.gated/
   unread_streak 验收）；老账不变；旧 8000 进程与新代码共用 registry 会抹掉新字段（仅本机混跑）。
+
+## 2026-12-26（第五十四跑）
+- 线上第 45 天不可达（curl 12s http=000；SSH 主机指纹变化/公钥被拒）→ 写「没有数据可判」；
+  本地 app.log 仅 ranks.refresh sched、search.start=0 → 无真实流量，known-missing 不新增。
+- 隔离库 + 8123 当前代码 24 本探针：命中 22/24、可读 20/24；3 本 0 可读全是已知账
+  （置身事内确认无源、我们仨 kunnu8 空壳、虞运 tadu 退池后 0 候选），
+  人类简史首轮 0 可读是瞬态 ConnectError、复跑 2 候选 2 可读 3.68s。25 行账本审计 0 不符。
+- 主线：库命中短路引擎只看 lib_fail_streak，不认我们自己的域名冷却（90s）→
+  一次瞬态 ConnectError 后该域名全部库中书 0 可读且引擎一次不问（216 本/149 域，34 域 101 本多书）。
+  修 web.py `_lib_unusable`（含 cooldown_left，不写 fail_streak）+ engine web_ledger
+  分写 `冷却N→仍出去找` + EVENTS 同步。
+- 判据 test_registry ⑨i（237 全绿，含两条反向）；mutate 库短路 5→8 条，反证 8/8 全抓、
+  源码逐字节还原；相关静态套件全绿。
+- 端到端隔离库：标 xyyuedu 冷却后 Engine.search 人类简史 → 引擎被问、registry_cooled=1、
+  2 候选 / 1 可读（nana00），修前同场景 0 可读。
+- ship `logs/ship-1226.log` 42m04s：静态 58 + 真机 24 全绿，[3/4] SSH 同步失败 → 未部署
+  （线上仍 6adaf5a）；代码 commit cb46951，报告/记忆提交后 push。
+- 欠账：实例 45 天不可达+SSH 拒；首轮瞬态 ConnectError 当次仍 0 可读（只堵了后 90s）；老账不变。
