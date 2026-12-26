@@ -1438,6 +1438,58 @@ def main() -> int:
             _D.discover = _old_discover
 
         # -----------------------------------------------------------------
+        print("\n—— ⑨i 库命中域名正在本地冷却 → 不许把整轮联网关掉（2026-12-26）——")
+        # 现场：《人类简史》@xyyuedu.com 一次瞬态 ConnectError → 域名被锁 90s；
+        # 库命中仍短路引擎 → 该域名下所有库中书在窗口内都 `候选=1 可读=0`。
+        from app import utils as _U
+        _cool_book = "https://cool-lib.example.com/book/1"
+        R.note_book(_cool_book, title="冷却中的书", host="cool-lib.example.com",
+                    chapters=8)
+        _old_discover2 = _D.discover
+        try:
+            _U.cooldown_clear()
+            _calls2: list[str] = []
+            _D.discover = lambda kw, log=None: (_calls2.append(kw) or [])
+            _wc = _DW()
+            _oc = _wc.search("冷却中的书")
+            check("反向：域名不在冷却时，库命中仍走快路（不联网）",
+                  not _calls2, str(_calls2))
+            check("反向：健康快路照常交回库里的书",
+                  any((getattr(r, "url", "") or "") == _cool_book for r in _oc))
+
+            _U.mark_blocked(_cool_book, 90.0, why="测试：连接被拒绝")
+            _calls2.clear()
+            _wc2 = _DW()
+            _oc2 = _wc2.search("冷却中的书")
+            check("★ 域名在本地冷却 → 必须去问引擎一次（不再命中即 return）",
+                  _calls2 == ["冷却中的书"], str(_calls2))
+            check("★ 库命中的书仍带回去（引擎 0 条时不许更差）",
+                  any((getattr(r, "url", "") or "") == _cool_book for r in _oc2))
+            check("账上单开 冷却=1（不混进 曾失败）",
+                  (_wc2.last_tally or {}).get("registry_cooled") == 1
+                  and not (_wc2.last_tally or {}).get("registry_stale"),
+                  str(_wc2.last_tally))
+            check("★ 联网核 写明「冷却→仍出去找」",
+                  "冷却1→仍出去找" in _wl(_wc2.last_tally).get("联网核", ""),
+                  str(_wl(_wc2.last_tally)))
+            check("★ 冷却不写书的失败账（fail_streak 仍 0）",
+                  int((R.known_book(_cool_book) or {}).get("fail_streak", 0) or 0) == 0,
+                  str(R.known_book(_cool_book))[:120])
+            _led2 = _wl({"cands": 3, "hit": [], "registry_hit": 1,
+                         "registry_cooled": 1})
+            check("有 cands 的账本也带 冷却=1",
+                  "(冷却1)" in _led2.get("联网核", ""), str(_led2))
+
+            _U.cooldown_clear()
+            _calls2.clear()
+            _wc3 = _DW()
+            _wc3.search("冷却中的书")
+            check("反向：冷却解除后恢复快路", not _calls2, str(_calls2))
+        finally:
+            _U.cooldown_clear()
+            _D.discover = _old_discover2
+
+        # -----------------------------------------------------------------
         print("\n—— 护栏：全清要显式确认 ——")
         # 先落一次盘：缩水护栏是拿「盘上那份」当基准的，
         # 上面这些 note_* 都还压在内存里（落盘有 1 秒节流）

@@ -21,7 +21,7 @@ import time
 from .. import discovery, registry, webfetch
 from ..logging_setup import log_event
 from ..models import Book, BookResult, Chapter
-from ..utils import deadline_passed, fetch_text, host_of
+from ..utils import cooldown_left, deadline_passed, fetch_text, host_of
 from .base import (Source, check_content_quality, note_for_exception,
                    sample_error_info, tidy_content)
 
@@ -45,6 +45,25 @@ def _merge_by_url(lib: list[BookResult], fresh: list[BookResult]) -> list[BookRe
             seen.add(u)
         out.append(it)
     return out
+
+
+def _lib_unusable(r: BookResult) -> bool:
+    """来源库这条命中，这一轮还值不值得信（能不能省掉问引擎）。
+
+    两种情况不算「已经找到了」：
+      · `lib_fail_streak >= 1`：这条地址失败过（404 / 正文判假回流，2026-12-14）；
+      · `cooldown_left(url) > 0`：域名正被**我们自己的**本地冷却锁着
+        （2026-12-26）。冷却期内 `fetch_text` 第一行就抛 `LocalCooldown`，
+        这个地址必然开不出页，可旧判据只看失败史 → 命中即 return →
+        引擎一次不问 → 该域名下**每一本**库里存着的书在窗口内都是
+        `候选=1 可读=0`。《人类简史》@xyyuedu.com 一次瞬态 ConnectError
+        被锁 90s 就是这个形态（2 分钟后同代码 2 候选 2 可读）。
+        冷却只是我们自己的保护，**不写 fail_streak**（不把好书记死），
+        只让这一轮照常去问引擎。
+    """
+    if int(getattr(r, "lib_fail_streak", 0) or 0) >= 1:
+        return True
+    return cooldown_left(getattr(r, "url", "") or "") > 0
 
 
 class DiscoveredSource(Source):
@@ -81,7 +100,10 @@ class DiscoveredSource(Source):
         # 更要命的是**重试也救不回来**：引擎的"本地没一条可读、出去找"这条路
         # 调的还是这个 `search()`，于是又命中同一条死链 —— 结构性死循环，
         # 只有连着失败 3 次把那本书摘掉才出得去（而失败只在有人搜它时才记）。
-        stale = [r for r in hit if int(getattr(r, "lib_fail_streak", 0) or 0) >= 1]
+        stale = [r for r in hit if _lib_unusable(r)]
+        failed_n = sum(1 for r in stale
+                       if int(getattr(r, "lib_fail_streak", 0) or 0) >= 1)
+        cooled_n = len(stale) - failed_n
         if hit and not stale:
             if self.log:
                 try:
@@ -93,18 +115,21 @@ class DiscoveredSource(Source):
             self.last_tally = {"registry_hit": len(hit)}
             return hit
         if stale:
-            # 命中但地址失败过 → 照样出去找。库命中仍然带回去（也许只是偶发
-            # 404），但**不许拿它当"不用再问了"的理由**。
+            # 命中但地址失败过 / 域名在本地冷却 → 照样出去找。库命中仍然带回去
+            # （也许只是偶发 404，或冷却很快就到期），但**不许拿它当
+            # "不用再问了"的理由**。
             log_event(logger, "book.stale", 书名=keyword[:30],
-                      库里=len(hit), 曾失败=len(stale),
+                      库里=len(hit), 曾失败=failed_n, 冷却中=cooled_n,
                       地址=(stale[0].url or "")[:90])
-        # 2) 库里没有 / 命中的都失败过 → 出去找
+        # 2) 库里没有 / 命中的都不可用 → 出去找
         out = discovery.discover(keyword, log=self.log)
         self.last_tally = discovery.last_tally()
         # 账本要能回答"这轮的候选是谁给的"：库 / 引擎各几条，别混成一笔。
         self.last_tally["registry_hit"] = len(hit)
-        if stale:
-            self.last_tally["registry_stale"] = len(stale)
+        if failed_n:
+            self.last_tally["registry_stale"] = failed_n
+        if cooled_n:
+            self.last_tally["registry_cooled"] = cooled_n
         return _merge_by_url(hit, out)
 
     # ------------------------------------------------------------------

@@ -501,6 +501,8 @@ def web_ledger(tally: Optional[dict]) -> dict:
         s = f"库命中={tally.get('registry_hit', 0)}"
         if tally.get("registry_stale"):
             s += f"(曾失败{tally['registry_stale']}→仍出去找)"
+        if tally.get("registry_cooled"):
+            s += f"(冷却{tally['registry_cooled']}→仍出去找)"
         return {"联网核": s}
 
     def _pack(names: list[str]) -> str:
@@ -528,6 +530,8 @@ def web_ledger(tally: Optional[dict]) -> dict:
         s += f" 库命中={tally['registry_hit']}"
         if tally.get("registry_stale"):
             s += f"(曾失败{tally['registry_stale']})"
+        if tally.get("registry_cooled"):
+            s += f"(冷却{tally['registry_cooled']})"
     if tally.get("unchecked"):
         s += f" 未核={tally['unchecked']}"
     # 候选是谁给的：分不清「百度一条没返回」和「返回了但被截掉」就复盘不了。
