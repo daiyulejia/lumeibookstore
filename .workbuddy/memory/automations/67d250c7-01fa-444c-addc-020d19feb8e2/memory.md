@@ -979,3 +979,19 @@
 - ship `logs/ship-1226.log` 42m04s：静态 58 + 真机 24 全绿，[3/4] SSH 同步失败 → 未部署
   （线上仍 6adaf5a）；代码 commit cb46951，报告/记忆提交后 push。
 - 欠账：实例 45 天不可达+SSH 拒；首轮瞬态 ConnectError 当次仍 0 可读（只堵了后 90s）；老账不变。
+
+## 2026-12-27（第五十五跑）
+- 线上第 46 天不可达（curl 12s http=000；SSH 主机指纹变化/公钥被拒）→ 写「没有数据可判」；
+  本地仅 ranks.refresh、search.start=0 → 无真实流量，known-missing 不新增。
+- 隔离库 + 8123 当前代码 24 本探针：命中 22、可读 19；5 本 0 可读逐本定性
+  （繁体书 0 候选 + 我们仨/置身事内/虞运已知账，快穿·繁花为本次主线瞬态）。
+- 主线《快穿·繁花》候选=1 可达=0 可读=0 耗时 16.0s：probe_all 的 budget 只等 wait 不透传、
+  _probe_one 用 fast_mode 默认 12s 不认墙钟 → 超时后后台线程仍回写；基类/gutenberg/wikisource 的
+  probe 用 except Exception 把 BudgetSpent/LocalCooldown 吞成 ok=False；账本无「未验」格；
+  verify_samples 把三种不可抽样结局统称 probe=0 warn。
+- 修：models 加 probe_cut；probe_all 传 deadline 给 _probe_one（wall_deadline+fast_mode(retries=0)）、
+  截断防回写、账本 /未验N、三份 probe 放行预算/冷却、verify_samples 三笔证据分写。
+- 判据 test_sample_truth 7A~7E 九项（45/0）；mutate 探测墙钟 7/7 全抓、逐字节还原；相关 9+ 套全绿。
+- 端到端 8123 重启后：快穿·繁花 1/1/1 3.7s；三体 3/3 可读 3.3s。
+- ship logs/ship-1227.log 43m53s：静态 58 + 真机 24 全绿，[3/4] SSH 同步失败 → 未部署（线上仍 6adaf5a）；
+  commit a0441f2 已推 main。欠账：实例 46 天不可达+SSH 拒，恢复后核 md5 补 ship；老账不变。
