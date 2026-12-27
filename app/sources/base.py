@@ -237,6 +237,15 @@ class Source(ABC):
         try:
             # 只取"够判定"的那份目录，不跟分页到底（见 read_toc）。
             chapters = self.read_toc(result)
+        except (BudgetSpent, LocalCooldown):
+            # ⚠ 这两类不是「页面打不开」，不能吞成 ok=False：
+            #   · BudgetSpent：探测段整段墙钟到点（2026-12-27）→ `_probe_one`
+            #     要把候选留在「未验证」，不是判成不可用；
+            #   · LocalCooldown：卡在我们自己的冷却上（一个请求都没发）→
+            #     `_probe_one` 要单独记 `probe_cooled`，账本才写得出 `冷却N`。
+            #   原来这里只有一句 `except Exception` 全包成 ok=False，
+            #   于是真实来源的本地冷却从没进过 `冷却N`（只有测试替身走异常才进）。
+            raise
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "chapters": 0,
                     "note": note_for_exception(e), "ms": _ms(t0)}

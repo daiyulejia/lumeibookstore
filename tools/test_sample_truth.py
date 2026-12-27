@@ -183,6 +183,67 @@ class HangFetchSampleSrc(_FakeBase):
         return {"ok": True, "chars": len(text or ""), "note": ""}
 
 
+class HangFetchProbeSrc(_FakeBase):
+    """探测真的走 fetch_text（和真实来源的 probe 同一条路）。"""
+    name = "hangprobe"
+
+    def probe(self, r):
+        U.fetch_text("https://hang.test/toc/1")
+        return {"ok": True, "chapters": 1, "note": "", "ms": 1}
+
+
+class BaseProbeCoolSrc(Source):
+    """**不覆写** probe，走基类 `Source.probe` → read_toc 抛本地冷却。"""
+    name = "baseprobecool"
+    display = "基类探测冷却"
+    priority = 1
+    enabled = True
+
+    def search(self, kw):
+        return [BookResult(title=kw, source=self.name,
+                           url="http://baseprobecool/1")]
+
+    def read_toc(self, result, *, full=False):
+        from app.errors import LocalCooldown
+        raise LocalCooldown(30.0, "baseprobecool.test")
+
+    def get_chapters(self, r): return []
+    def fetch(self, *a, **k): raise AssertionError("不该走到这")
+
+
+class BaseProbeBudgetSrc(BaseProbeCoolSrc):
+    """**不覆写** probe，走基类 `Source.probe` → read_toc 抛 BudgetSpent。"""
+    name = "baseprobebudget"
+    display = "基类探测预算"
+    priority = 1
+
+    def search(self, kw):
+        return [BookResult(title=kw, source=self.name,
+                           url="http://baseprobebudget/1")]
+
+    def read_toc(self, result, *, full=False):
+        from app.errors import BudgetSpent
+        raise BudgetSpent("模拟：探测段墙钟到点")
+
+
+class LateProbeSrc(Source):
+    """探测会晚点返回 ok=True —— 用来抓「超预算后后台线程又回写 available」。"""
+    name = "lateprobe"
+    display = "晚回探测源"
+    priority = 1
+    enabled = True
+
+    def search(self, kw):
+        return [BookResult(title=kw, source=self.name, url="http://lateprobe/1")]
+
+    def probe(self, r):
+        time.sleep(0.35)
+        return {"ok": True, "chapters": 3, "note": "", "ms": 350}
+
+    def get_chapters(self, r): return []
+    def fetch(self, *a, **k): raise AssertionError("不该走到这")
+
+
 class _HangClient:
     """替身 HTTP 客户端：按传进来的 timeout 睡满再抛读超时。
 
@@ -191,15 +252,18 @@ class _HangClient:
     记录**每次请求实际拿到的 timeout**——这就是被墙钟夹过的证据。
     """
 
-    def __init__(self):
+    def __init__(self, cap: float = 30.0):
         self.timeouts: list = []
         self.stop = threading.Event()
+        self.called = threading.Event()
+        self.cap = cap
 
     def get(self, url, **kw):
         to = kw.get("timeout")
         self.timeouts.append(to)
+        self.called.set()
         wait = float(to) if isinstance(to, (int, float)) else 4.0
-        self.stop.wait(min(wait, 30.0))
+        self.stop.wait(min(wait, self.cap))
         raise httpx.ReadTimeout("timed out")
 
     def close(self):
@@ -625,6 +689,181 @@ def _run() -> int:
     else:
         bad(f"单本上限没生效：dt={dt_cap:.2f}s ok={r10.sample_ok} "
             f"inconc={r10.sample_inconclusive}")
+
+    # -----------------------------------------------------------------
+    section("7. 探测墙钟：整段预算要传到每一跳；到点=未验完，不是打不开")
+    # 2026-12-27 现场《快穿·繁花》：
+    #   search.done 书名=快穿·繁花 候选=1 成书=1 确切=0 可达=0 可读=0
+    #               探测=2轮/探1个/跳过已验1/冷却0 耗时ms=16019
+    #   09:06:21 探测开始 → 09:06:31 探测超预算 → 后台线程还在跑（跑完零 verify 账）
+    # 根因：`_probe_one` 只 `fast_mode()`（默认 12s + 1 次重试），不认整段墙钟；
+    # `probe_all` 的 deadline 只用于"等不等它"。12-18 只修了抽样那一段。
+    from app.errors import BudgetSpent, LocalCooldown
+
+    # 7A. `_probe_one` 收到 deadline：慢请求按剩余墙钟收手、未验完、不发第二枪
+    hc = _HangClient(cap=1.0)
+    old_get_client = U.get_client
+    try:
+        U.get_client = lambda *a, **k: hc
+        engA = E.Engine(sources=[HangFetchProbeSrc()])
+        rA = BookResult(title="探测慢书", source="hangprobe",
+                        url="http://hangprobe/1")
+        t0 = time.time()
+        engA._probe_one(rA, deadline=time.time() + 0.35)
+        dtA = time.time() - t0
+    finally:
+        U.get_client = old_get_client
+        hc.close()
+    got_to = hc.timeouts[0] if hc.timeouts else None
+    if (dtA < 1.2 and got_to is not None and float(got_to) <= 0.6
+            and rA.available is None and rA.probe_cut is True
+            and len(hc.timeouts) == 1):
+        ok(f"探测按整段墙钟收手（{dtA:.2f}s，传给客户端 timeout={got_to}），"
+           f"只发一枪不重试 → 未验证且 probe_cut=True")
+    else:
+        bad(f"探测没认整段墙钟：dt={dtA:.2f}s timeout={got_to!r} "
+            f"n={len(hc.timeouts)} available={rA.available} "
+            f"cut={rA.probe_cut} note={rA.note!r}")
+
+    # 7B. 基类 `Source.probe` 必须把 BudgetSpent / LocalCooldown 放出来
+    #     （原来 `except Exception` 全吞成 ok=False → 冷却不进账、无结论被当判假）
+    engB = E.Engine(sources=[BaseProbeCoolSrc(), BaseProbeBudgetSrc()])
+    talB: dict = {}
+    outB_cool = engB.probe_all(
+        BaseProbeCoolSrc().search("基类冷却"), tally=talB)
+    outB_bud = engB.probe_all(
+        BaseProbeBudgetSrc().search("基类预算"), tally=talB)
+    rBc = outB_cool[0] if outB_cool else None
+    rBb = outB_bud[0] if outB_bud else None
+    if (rBc is not None and rBc.available is False
+            and rBc.probe_cooled is True and talB.get("cooled") == 1
+            and "冷却1" in E.probe_ledger(talB)["探测"]):
+        ok("基类 probe 的本地冷却不再被吞：available=False、probe_cooled=True、"
+           f"账本 {E.probe_ledger(talB)['探测']}")
+    else:
+        bad(f"基类 probe 吞了本地冷却：avail={getattr(rBc, 'available', None)} "
+            f"cooled_flag={getattr(rBc, 'probe_cooled', None)} tally={talB}")
+    if (rBb is not None and rBb.available is None and rBb.probe_cut is True
+            and talB.get("cut") == 1 and "未验1" in E.probe_ledger(talB)["探测"]):
+        ok("基类 probe 的 BudgetSpent → available=None(未验证) + 账本 "
+           f"{E.probe_ledger(talB)['探测']}")
+    else:
+        bad(f"BudgetSpent 被当成判假：avail={getattr(rBb, 'available', None)} "
+            f"cut={getattr(rBb, 'probe_cut', None)} tally={talB}")
+
+    # 7C. 预算到点后后台线程晚点跑完，也不许回写 available（像 sample_cut 一样）
+    late = LateProbeSrc()
+    engC = E.Engine(sources=[late])
+    rC = BookResult(title="晚回书", source="lateprobe", url="http://lateprobe/1")
+    talC: dict = {}
+    t0 = time.time()
+    engC.probe_all([rC], budget=0.1, tally=talC)
+    dtC = time.time() - t0
+    time.sleep(0.45)
+    if (dtC < 0.8 and rC.available is None and rC.probe_cut is True
+            and talC.get("cut") == 1 and "未验1" in E.probe_ledger(talC)["探测"]):
+        ok(f"超预算 {dtC:.2f}s 返回；晚到的 probe 结果不覆盖状态（available 仍 None）、"
+           f"账本点名 未验1")
+    else:
+        bad(f"超预算候选被后台回写/账本没记：dt={dtC:.2f}s "
+            f"available={rC.available} cut={rC.probe_cut} tally={talC}")
+
+    # 7C2. probe_all 的整段 deadline 必须**传进 worker**（不是只用于"等不等"）
+    #      旧代码只 `fast_mode()` 默认 12s 超时 → 请求拿到的 timeout 是 12s
+    hc2 = _HangClient(cap=1.0)
+    old_get_client = U.get_client
+    try:
+        U.get_client = lambda *a, **k: hc2
+        engC2 = E.Engine(sources=[HangFetchProbeSrc()])
+        rC2 = BookResult(title="整段慢书", source="hangprobe",
+                         url="http://hangprobe/2")
+        talC2: dict = {}
+        t0 = time.time()
+        engC2.probe_all([rC2], budget=0.2, tally=talC2)
+        dtC2 = time.time() - t0
+        hc2.called.wait(0.5)
+        time.sleep(0.05)
+    finally:
+        U.get_client = old_get_client
+        hc2.close()
+    toC2 = hc2.timeouts[0] if hc2.timeouts else None
+    if (dtC2 < 0.9 and toC2 is not None and float(toC2) <= 0.5
+            and rC2.available is None and rC2.probe_cut is True
+            and talC2.get("cut") == 1):
+        ok(f"probe_all 把整段 deadline 传进了 worker：单请求 timeout={toC2} "
+           f"（不是 12s）、{dtC2:.2f}s 返回、未验完")
+    else:
+        bad(f"probe_all 没把墙钟传进 worker：dt={dtC2:.2f}s timeout={toC2!r} "
+            f"available={rC2.available} cut={rC2.probe_cut} tally={talC2}")
+
+    # 7D. 反向：预算充足的正常探测必须照旧可用，且不误标未验
+    rD = BookResult(title="正常书", source="goodtext", url="http://goodtext/1")
+    engD2 = E.Engine(sources=[GoodTextSrc()])
+    talD: dict = {}
+    outD = engD2.probe_all([rD], budget=1.0, tally=talD)
+    if (outD and outD[0].available is True and outD[0].probe_cut is False
+            and "未验" not in E.probe_ledger(talD)["探测"]):
+        ok(f"正常探测照旧 available=True，账本无误标的未验：{E.probe_ledger(talD)['探测']}")
+    else:
+        bad(f"正常探测被误伤：{outD} tally={talD}")
+
+    # 7E. 日志不许再说反话：`不可抽样` 三种原因分开写，只有"没探测"才 warn
+    import logging as _logging
+
+    class _LRec(_logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.recs: list[tuple[int, str]] = []
+
+        def emit(self, rec):
+            try:
+                self.recs.append((rec.levelno, rec.getMessage()))
+            except Exception:  # noqa: BLE001
+                pass
+
+    hL = _LRec()
+    lgE = _logging.getLogger("novel.engine")
+    old_lev = lgE.level
+    try:
+        lgE.addHandler(hL)
+        lgE.setLevel(_logging.DEBUG)
+        engE = E.Engine(sources=[])
+        r_down2 = BookResult(title="坏书2", source="x", url="http://x/11")
+        r_down2.available = False
+        engE.verify_samples([r_down2], budget=0.1)
+        rec_down = list(hL.recs)
+        hL.recs.clear()
+        r_cut2 = BookResult(title="慢书2", source="x", url="http://x/12")
+        r_cut2.available = None
+        r_cut2.probe_tried = True
+        engE.verify_samples([r_cut2], budget=0.1)
+        rec_cut = list(hL.recs)
+        hL.recs.clear()
+        r_never2 = BookResult(title="没探书2", source="x", url="http://x/13")
+        r_never2.available = None
+        r_never2.probe_tried = False
+        engE.verify_samples([r_never2], budget=0.1)
+        rec_never = list(hL.recs)
+    finally:
+        lgE.removeHandler(hL)
+        lgE.setLevel(old_lev)
+    m_down = " ".join(m for _, m in rec_down)
+    m_cut = " ".join(m for _, m in rec_cut)
+    m_never = " ".join(m for _, m in rec_never)
+    if ("probe=0" not in m_down and "探测不可用1" in m_down
+            and all(lv != _logging.WARNING for lv, _ in rec_down)):
+        ok(f"全不可用不再谎报 probe=0，且是 INFO：{m_down[:80]}")
+    else:
+        bad(f"全不可用仍被写成 probe=0 / warn：{m_down!r}")
+    if "probe=0" not in m_cut and "探测未完成1" in m_cut:
+        ok(f"探测未完成如实写：{m_cut[:80]}")
+    else:
+        bad(f"探测未完成被写成 probe=0：{m_cut!r}")
+    if ("probe=0" in m_never and "未探测1" in m_never
+            and any(lv == _logging.WARNING for lv, _ in rec_never)):
+        ok(f"真没探测才是 WARNING + probe=0：{m_never[:80]}")
+    else:
+        bad(f"真 probe=0 没被点出：{m_never!r}")
 
     print(f"\n结果：通过 {ok_n} · 失败 {bad_n}")
     return 1 if bad_n else 0

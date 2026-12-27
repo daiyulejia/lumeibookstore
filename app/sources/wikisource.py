@@ -12,7 +12,7 @@ import logging
 import threading
 from urllib.parse import urlencode
 
-from ..errors import SourceBlocked
+from ..errors import BudgetSpent, LocalCooldown, SourceBlocked
 from ..models import Book, BookResult, Chapter
 from ..utils import get_client, clean_text, clean_wikitext, cached
 from .base import Source, note_for_exception
@@ -131,6 +131,8 @@ class WikisourceSource(Source):
         page = result.url or result.title
         try:
             subs = self._subpages(page)
+        except (BudgetSpent, LocalCooldown):
+            raise
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "chapters": 0,
                     "note": note_for_exception(e), "ms": el()}
@@ -141,6 +143,8 @@ class WikisourceSource(Source):
         # 子页面很少 → 可能是单页作品，取一次正文确认不是空页
         try:
             text = self._batch_texts([page]).get(page, "")
+        except (BudgetSpent, LocalCooldown):
+            raise
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "chapters": 0,
                     "note": note_for_exception(e), "ms": el()}

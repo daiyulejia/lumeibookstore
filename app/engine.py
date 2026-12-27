@@ -21,7 +21,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
 
 from .aggregate import group as group_books
-from .errors import SourceBlocked, is_local_cooldown
+from .errors import BudgetSpent, SourceBlocked, is_local_cooldown
 from .library import Library, book_id as lib_book_id
 from .logging_setup import log_event
 from .models import Book, BookResult, Chapter
@@ -400,6 +400,12 @@ def probe_ledger(tally: Optional[dict]) -> dict:
     `候选=1 可读=0 耗时ms=2452`，卡片备注「该站点刚被限流，冷却中（还剩 61s）」——
     而那个站在 90 秒前还好好的，是我们自己探测超时给它上的锁。
     不单开一格的话，「这本书读不了」和「我们自己锁了 90 秒」在日志里一样。
+
+    2026-12-27 加第五格 `未验=`：**探过但到点还没出结论**的候选数（探测段整段
+    墙钟到点 / 单本被截断 / 已验够提前收手）。现场《快穿·繁花》：
+    `候选=1 成书=1 确切=0 可达=0 可读=0 … 探测=2轮/探1个/跳过已验1/冷却0`
+    耗时 16019ms —— 那个唯一的候选探测超预算停在 available=None，日志里
+    却没有任何一格说明「探了但没验完」，读起来像"验过、打不开"。
     """
     if not tally:
         return {"探测": "-"}
@@ -411,6 +417,10 @@ def probe_ledger(tally: Optional[dict]) -> dict:
     tail = f"/冷却{cooled}"
     if hosts:
         tail += f"({','.join(dict.fromkeys(hosts))})"
+    cut = int(tally.get("cut", 0) or 0)
+    if cut:
+        # 没探出结论的必须单列；不写就是沉默地把"没验完"混进"探过了"。
+        tail += f"/未验{cut}"
     return {"探测": (f"{tally.get('rounds', 0)}轮"
                      f"/探{tally.get('probed', 0)}个"
                      f"/跳过已验{tally.get('skipped', 0)}"
@@ -2038,10 +2048,16 @@ class Engine:
         if not head:
             return results
 
-        pool = ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(head)))
-        futs = {pool.submit(self._probe_one, r): r for r in head}
-        ok = 0
+        # ⚠ 整段墙钟必须在**提交线程之前**算好并传进每个 worker（2026-12-27）：
+        #   原来 deadline 只用于"等不等它"，worker 里 `fast_mode()` 用的是默认
+        #   12s 超时 + 1 次重试、还不认墙钟 —— 一个慢候选跑过 9~12s 的探测
+        #   预算后，引擎先返回 `可达=0`（读起来像"验过、打不开"），后台线程
+        #   还在继续发请求，跑完也没留下一条 verify 账（监听循环早就退出了）。
+        #   与 2026-12-18 抽样墙钟同一条：整段 N 秒要传到每一跳。
         deadline = time.time() + budget
+        pool = ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(head)))
+        futs = {pool.submit(self._probe_one, r, deadline): r for r in head}
+        ok = 0
         waiting = set(futs)
         try:
             # ⚠⚠ 这里**不能**写 `for fut in as_completed(futs, timeout=budget)`。
@@ -2118,6 +2134,11 @@ class Engine:
                 if hit_enough:
                     break
         finally:
+            # 收手时还没出结论的候选标成截断：后台线程就算晚点跑完，也不许再
+            # 回写 available（与抽样 sample_cut 同一道防线，2026-12-27）。
+            for r in head:
+                if r.available is None and r.probe_tried:
+                    r.probe_cut = True
             # 超时的线程不再等待，让它们在后台自然结束
             pool.shutdown(wait=False, cancel_futures=True)
             # 「这轮有几个候选是卡在我们自己的冷却上、一个请求都没发」。
@@ -2128,6 +2149,9 @@ class Engine:
                     if r.probe_cooled:
                         tally["cooled"] = int(tally.get("cooled", 0)) + 1
                         tally.setdefault("cooled_hosts", []).append(host_of(r.url))
+                    elif r.probe_cut:
+                        # 探了但没验完 → 单独一格，不混进「验过不可用」。
+                        tally["cut"] = int(tally.get("cut", 0)) + 1
 
         # 排序：可读优先 → 章节多的优先 → 相关性高的优先
         return sorted(results, key=lambda r: (
@@ -2136,7 +2160,7 @@ class Engine:
             -r.score,
         ))
 
-    def _probe_one(self, r: BookResult) -> BookResult:
+    def _probe_one(self, r: BookResult, deadline: Optional[float] = None) -> BookResult:
         # 先记"试过"，再动手。看的是"尝试"而不是"验完"：
         # 超预算被扔下的候选 `available` 仍是 None，靠它去重等于没去重
         # （2026-12-06《人类简史》：同一个候选被第二处 probe_all 又探 12 秒）。
@@ -2147,10 +2171,30 @@ class Engine:
             r.note = "未安装该来源"
             return r
         r.source_display = src.display
+        if deadline is None:
+            deadline = time.time() + PROBE_BUDGET
+        left = deadline - time.time()
+        if left <= 0.0:
+            # 探测预算一上来就没了：一个请求都不发，保持「未验证」。
+            r.probe_cut = True
+            return r
+        # 整段墙钟传到每一跳（2026-12-27，与 12-18 抽样同一道防线）：
+        # `fast_mode(retries=0, timeout=left)` 只管单次请求；多页目录的后续请求
+        # 靠 `wall_deadline` 让 fetch_text 每次夹到剩余预算内。
         try:
-            with fast_mode():
+            with wall_deadline(deadline), fast_mode(
+                    retries=0, timeout=max(0.05, left)):
                 info = src.probe(r)
         except Exception as e:  # noqa: BLE001
+            if r.probe_cut:
+                return r
+            # ⚠ 这里不能用 `deadline_passed()`：`with wall_deadline` 出栈时已经
+            #   把线程局部恢复成 None 了，直接拿手里的 deadline 比。
+            if isinstance(e, BudgetSpent) or time.time() >= deadline:
+                # 到点收手 = 没验完（无结论），不是"这本书打不开"。
+                r.probe_cut = True
+                r.note = note_for_exception(e)
+                return r
             r.available = False
             r.note = note_for_exception(e)
             # 卡在**我们自己**的冷却上（一个请求都没发）—— 不能和"这站页面打不开"
@@ -2158,7 +2202,15 @@ class Engine:
             if is_local_cooldown(e):
                 r.probe_cooled = True
             return r
-        r.available = bool(info.get("ok"))
+        if r.probe_cut:
+            return r
+        ok = info.get("ok")
+        if ok is None:
+            # 来源自己交回无结论 → 保持「未验证」，不算打不开。
+            r.probe_cut = True
+            r.note = (info.get("note") or "").strip()
+            return r
+        r.available = bool(ok)
         r.chapter_count = int(info.get("chapters") or 0)
         # 探测**没话要说**时，别把原有的备注抹掉。
         # 联网发现的结果身上带着「来自 落霞读书」这种站名备注，
@@ -2220,10 +2272,37 @@ class Engine:
             #   后果是「说好了要验正文，实际一个字都没验」，而前端仍按
             #   `sample_ok === null` 显示「正文未验证」—— 看着像"还没轮到"，
             #   其实是"根本不会发生"。留一条 warn 让它在日志里现形。
+            #
+            # ⚠ 2026-12-27：原来这一条写死「available 全为空（多半是 probe=0
+            #   时调用）」，可 `not any(r.available)` 至少有三种相反结局：
+            #   · 压根没探测（available=None 且 probe_tried=False）→ 才是 probe=0；
+            #   · 探测到点没验完（None 且 probe_tried=True）→ 预算用尽；
+            #   · 验完确实都打不开（available=False）→ 正常的"没有可用候选"。
+            #   今天《繁花》(down) 与《快穿·繁花》(cut) 都被这条误报成 probe=0，
+            #   日志读起来像"调用方关了探测"。必须按证据分开写，只有第一种才 warn。
             if results and not any(r.available for r in results):
-                logger.warning(
-                    "抽样校验被跳过：%d 个候选的 available 全为空（多半是 probe=0 时调用）"
-                    "—— 正文不会得到验证", len(results))
+                never = sum(1 for r in results
+                            if r.available is None and not r.probe_tried)
+                cut = sum(1 for r in results
+                          if r.available is None and r.probe_tried)
+                down = sum(1 for r in results if r.available is False)
+                parts = []
+                if never:
+                    parts.append(f"未探测{never}")
+                if cut:
+                    parts.append(f"探测未完成{cut}")
+                if down:
+                    parts.append(f"探测不可用{down}")
+                why = "、".join(parts) or f"{len(results)} 个候选"
+                if never:
+                    logger.warning(
+                        "抽样校验被跳过：%d 个候选不可抽样（%s，probe=0 或探测没跑）"
+                        "—— 正文不会得到验证", len(results), why)
+                else:
+                    logger.info(
+                        "抽样校验被跳过：%d 个候选不可抽样（%s）"
+                        "—— 没有探测可用的候选，正文不会得到验证",
+                        len(results), why)
             return False
 
         # 同一来源最多抽两本 —— 每抽一本都要跨页请求，抽样不能比探测还贵。

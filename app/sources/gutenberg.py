@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urljoin
 
+from ..errors import BudgetSpent, LocalCooldown
 from ..models import Book, BookResult, Chapter
 from ..utils import get_client, clean_text, fetch_text
 from .base import Source
@@ -72,6 +73,10 @@ class GutenbergSource(Source):
         t0 = _t.time()
         try:
             txt = self._download_text(result)
+        except (BudgetSpent, LocalCooldown):
+            # 探测段墙钟到点 / 本地冷却：交回 `_probe_one` 归为「未验完 / 冷却」，
+            # 不许吞成 ok=False（否则被当成"这本书打不开"）。
+            raise
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "chapters": 0,
                     "note": str(e)[:70], "ms": int((_t.time() - t0) * 1000)}

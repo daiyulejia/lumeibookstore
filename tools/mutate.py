@@ -1051,14 +1051,16 @@ MUTATIONS: list[Mutation] = [
              BUDGET_TEST),
     Mutation("budget", "探测永远用满额（不看这一轮还剩多少）",
              ENGINE,
+             "        deadline = time.time() + budget\n"
              "        pool = ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(head)))\n"
-             "        futs = {pool.submit(self._probe_one, r): r for r in head}\n"
+             "        futs = {pool.submit(self._probe_one, r, deadline): r for r in head}\n"
              "        ok = 0\n"
-             "        deadline = time.time() + budget",
+             "        waiting = set(futs)",
+             "        deadline = time.time() + PROBE_BUDGET\n"
              "        pool = ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(head)))\n"
-             "        futs = {pool.submit(self._probe_one, r): r for r in head}\n"
+             "        futs = {pool.submit(self._probe_one, r, deadline): r for r in head}\n"
              "        ok = 0\n"
-             "        deadline = time.time() + PROBE_BUDGET",
+             "        waiting = set(futs)",
              BUDGET_TEST),
     Mutation("budget", "预算用光时静默跳过探测（把「没验」伪装成「验过不可用」）",
              ENGINE,
@@ -3569,6 +3571,68 @@ MUTATIONS: list[Mutation] = [
              ENGINE,
              '        s += f"/无结论{len(inconc)}({ih}{it})"',
              '        s += ""',
+             SAMPLE_TEST),
+
+    # ---- 探测墙钟 + 异常分类（2026-12-27）---------------------------------
+    # 现场《快穿·繁花》：`候选=1 可达=0 可读=0 探测=2轮/探1个/跳过已验1/冷却0
+    # 耗时ms=16019`。`_probe_one` 只 `fast_mode()`（12s + 1 次重试）不认整段墙钟，
+    # 引擎先返回可达=0，后台线程继续发请求且零 verify 账；基类 probe 又把
+    # BudgetSpent/LocalCooldown 吞成 ok=False（未验完被猜成打不开、冷却不进账）。
+    Mutation("探测墙钟", "_probe_one 不认整段墙钟（仍用 12s 默认超时+重试）",
+             ENGINE,
+             "            with wall_deadline(deadline), fast_mode(\n"
+             "                    retries=0, timeout=max(0.05, left)):\n"
+             "                info = src.probe(r)",
+             "            with fast_mode():\n"
+             "                info = src.probe(r)",
+             SAMPLE_TEST),
+    Mutation("探测墙钟", "probe_all 不把整段 deadline 传进 worker（只用来等）",
+             ENGINE,
+             "        futs = {pool.submit(self._probe_one, r, deadline): r for r in head}",
+             "        futs = {pool.submit(self._probe_one, r): r for r in head}",
+             SAMPLE_TEST),
+    Mutation("探测墙钟", "BudgetSpent 被记成「不可用」（没验完被当成书打不开）",
+             ENGINE,
+             "            if isinstance(e, BudgetSpent) or time.time() >= deadline:\n"
+             "                # 到点收手 = 没验完（无结论），不是\"这本书打不开\"。\n"
+             "                r.probe_cut = True\n"
+             "                r.note = note_for_exception(e)\n"
+             "                return r",
+             "            if isinstance(e, BudgetSpent) or time.time() >= deadline:\n"
+             "                r.available = False\n"
+             "                r.note = note_for_exception(e)\n"
+             "                return r",
+             SAMPLE_TEST),
+    Mutation("探测墙钟", "基类 probe 吞掉 BudgetSpent/LocalCooldown（冷却不进账/未验当判假）",
+             BASE,
+             "        except (BudgetSpent, LocalCooldown):\n"
+             "            # ⚠ 这两类不是「页面打不开」，不能吞成 ok=False：",
+             "        except ():\n"
+             "            # ⚠ 这两类不是「页面打不开」，不能吞成 ok=False：",
+             SAMPLE_TEST),
+    Mutation("探测墙钟", "截断后后台线程跑完仍回写 available（未验完翻供成可用）",
+             ENGINE,
+             "        if r.probe_cut:\n"
+             "            return r\n"
+             "        ok = info.get(\"ok\")",
+             "        if False:\n"
+             "            return r\n"
+             "        ok = info.get(\"ok\")",
+             SAMPLE_TEST),
+    Mutation("探测墙钟", "账本不写「未验=N」（探了没结论的沉默混进探过）",
+             ENGINE,
+             "    if cut:\n"
+             "        # 没探出结论的必须单列；不写就是沉默地把\"没验完\"混进\"探过了\"。\n"
+             "        tail += f\"/未验{cut}\"",
+             "    if False:\n"
+             "        tail += f\"/未验{cut}\"",
+             SAMPLE_TEST),
+    Mutation("探测墙钟", "全不可用也写成「probe=0」并报警（今天两本被这条误报成关探测）",
+             ENGINE,
+             "                if never:\n"
+             "                    logger.warning(",
+             "                if True:\n"
+             "                    logger.warning(",
              SAMPLE_TEST),
 
     # ---- 正文选块：名字带 content 的小广告块截胡正文（2026-12-20）----------
