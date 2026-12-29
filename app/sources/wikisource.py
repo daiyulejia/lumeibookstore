@@ -14,7 +14,8 @@ from urllib.parse import urlencode
 
 from ..errors import BudgetSpent, LocalCooldown, SourceBlocked
 from ..models import Book, BookResult, Chapter
-from ..utils import get_client, clean_text, clean_wikitext, cached
+from ..utils import (get_client, clean_text, clean_wikitext, cached,
+                     current_deadline)
 from .base import Source, note_for_exception
 
 logger = logging.getLogger("novel.wikisource")
@@ -216,6 +217,11 @@ class WikisourceSource(Source):
         time.sleep(seconds)
         return True
 
+    @staticmethod
+    def _wall_spent(last=None) -> BudgetSpent:
+        """阶段墙钟（探测/抽样段）到点：无结论，不是"站挂了"。"""
+        return BudgetSpent(f"阶段墙钟已用尽（维基文库 API）：{last or '预算用完'}")
+
     def _api(self, params: dict, retries: int = 5,
              deadline: float | None = None) -> dict:
         """发一次 API 请求。
@@ -223,14 +229,27 @@ class WikisourceSource(Source):
         `deadline`（绝对时间戳）为 None 时是**老行为**（抓正文/子页面用，
         那边慢一点可以接受）；传了 deadline 就变成「到点立刻放弃」——
         搜索路径必须传，理由见 SEARCH_BUDGET 的注释。
+
+        ⚠ 还要认线程局部的阶段墙钟 `current_deadline()`（2026-12-28）：
+          探测/抽样段用 `wall_deadline()` 声明整段预算（10s），但 probe 路径
+          调 `_api()` 时没传 deadline，于是这里 5 次重试 + 递增退避照样能跑
+          一两分钟 —— 引擎早已判「未验完」，后台线程还攥着连接池不放。
+          墙钟到点抛 `BudgetSpent`（无结论），由上层归到「未验完」。
         """
         url = f"{API}?{urlencode(params)}"
+        # 自己传的 deadline 与阶段墙钟取更早的那一个
+        cur = current_deadline()
+        wall_bound = cur is not None and (deadline is None or cur < deadline)
+        if wall_bound:
+            deadline = cur
         last: Exception | None = None
         for i in range(retries):
             if deadline is not None and time.time() >= deadline:
                 # 到点了：不再发第 N 次请求，也不再睡退避。
                 # 这里的 `last` 一定非空（第一次进来就可能为空 —— 那种情况下
                 # 说明预算给得比一次握手还短，如实报"超预算"）。
+                if wall_bound:
+                    raise self._wall_spent(last)
                 last = last or TimeoutError("搜索预算用完，没再发请求")
                 break
             # 单次请求的超时也不能超过剩余预算 —— 否则「3 次 × 25s 握手」
@@ -247,14 +266,20 @@ class WikisourceSource(Source):
                         code = data["error"].get("code", "")
                         last = RuntimeError(f"API error: {code}")
                         if not self._backoff(1.5 * (i + 1), deadline):
+                            if wall_bound:
+                                raise self._wall_spent(last)
                             break
                         continue
                     return data
                 last = RuntimeError(f"非 JSON 响应({r.status_code}): {r.text[:80]}")
+            except BudgetSpent:
+                raise
             except Exception as e:  # noqa: BLE001
                 last = e
             # 递增退避（1.0 / 2.5 / 4.5 / 7.0 …）—— 同样不许越过 budget。
             if not self._backoff(1.0 * (i + 1) + 0.5 * i * i, deadline):
+                if wall_bound:
+                    raise self._wall_spent(last)
                 break
         raise RuntimeError(f"API 请求失败: {last}")
 
@@ -272,6 +297,9 @@ class WikisourceSource(Source):
         }
         try:
             data = self._api(params)
+        except (BudgetSpent, LocalCooldown):
+            # 阶段墙钟到点 / 本地冷却：不是"没有子页面"，原样交给上层归因。
+            raise
         except Exception:  # noqa: BLE001
             return []
         pages = data.get("query", {}).get("allpages", [])
@@ -312,6 +340,8 @@ class WikisourceSource(Source):
                     except (KeyError, IndexError, TypeError):
                         wt = ""
                     out[title] = clean_wikitext(wt)
+            except (BudgetSpent, LocalCooldown):
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.debug("批量抓取失败: %s", e)
             done += len(chunk)

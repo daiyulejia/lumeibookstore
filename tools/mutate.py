@@ -1576,6 +1576,55 @@ MUTATIONS: list[Mutation] = [
              "            pass",
              BUDGET_SRC_TEST),
 
+    # ---- 探针墙钟：wikisource._api 不认阶段墙钟 + BudgetSpent 被吞（2026-12-28）----
+    # 12-27 把整段 deadline 传进 `_probe_one`，但 wikisource 的 probe 走
+    # `_subpages → _api` / `_batch_texts → _api`，两处都没传 deadline，`_api`
+    # 也不读 `current_deadline()` —— 5 次重试 + 递增退避照样能绕过 10s 探测段；
+    # 两个包装又用 `except Exception` 把 BudgetSpent 吞成「没有子页面 / 正文」。
+    Mutation("探针墙钟", "_api 不认阶段墙钟（probe 路径 5 次重试+退避绕过整段预算）",
+             WIKISOURCE,
+             "        cur = current_deadline()\n"
+             "        wall_bound = cur is not None and (deadline is None or cur < deadline)\n"
+             "        if wall_bound:\n"
+             "            deadline = cur",
+             "        cur = None\n"
+             "        wall_bound = False",
+             BUDGET_SRC_TEST),
+    Mutation("探针墙钟", "墙钟到点抛 RuntimeError 而不是 BudgetSpent（被 probe 吞成 ok=False）",
+             WIKISOURCE,
+             "        return BudgetSpent(f\"阶段墙钟已用尽（维基文库 API）：{last or '预算用完'}\")",
+             "        return RuntimeError(f\"阶段墙钟已用尽（维基文库 API）：{last or '预算用完'}\")",
+             BUDGET_SRC_TEST),
+    Mutation("探针墙钟", "入口处墙钟已过期时 break 成 RuntimeError（不发请求这件事对了，归因错了）",
+             WIKISOURCE,
+             "                if wall_bound:\n"
+             "                    raise self._wall_spent(last)\n"
+             "                last = last or TimeoutError(\"搜索预算用完，没再发请求\")",
+             "                if wall_bound:\n"
+             "                    break\n"
+             "                last = last or TimeoutError(\"搜索预算用完，没再发请求\")",
+             BUDGET_SRC_TEST),
+    Mutation("探针墙钟", "_subpages_raw 吞掉 BudgetSpent（probe 从「未验完」变成 ok=False）",
+             WIKISOURCE,
+             "        except (BudgetSpent, LocalCooldown):\n"
+             "            # 阶段墙钟到点 / 本地冷却：不是\"没有子页面\"，原样交给上层归因。\n"
+             "            raise",
+             "        except ():\n"
+             "            # 阶段墙钟到点 / 本地冷却：不是\"没有子页面\"，原样交给上层归因。\n"
+             "            raise",
+             BUDGET_SRC_TEST),
+    Mutation("探针墙钟", "_batch_texts 吞掉 BudgetSpent（probe 从「未验完」变成 ok=False）",
+             WIKISOURCE,
+             "            except (BudgetSpent, LocalCooldown):\n"
+             "                raise\n"
+             "            except Exception as e:  # noqa: BLE001\n"
+             "                logger.debug(\"批量抓取失败: %s\", e)",
+             "            except ():\n"
+             "                raise\n"
+             "            except Exception as e:  # noqa: BLE001\n"
+             "                logger.debug(\"批量抓取失败: %s\", e)",
+             BUDGET_SRC_TEST),
+
     # ------- 学站吞吐：单站成本必须与预算同量级 -------
     # 线上实测：120 秒预算只学完 0~1 个站（还剩 23 个），因为抓首页没走
     # fast_mode，一个死站最坏 200 秒。见 app/discovery.py 的注释。

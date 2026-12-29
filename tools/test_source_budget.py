@@ -485,6 +485,133 @@ def main() -> int:
         WS.time = _old_ws_time                  # type: ignore[assignment]
         WS.get_client = _old_ws_client          # type: ignore[assignment]
 
+    # ------------------------------------------------------------------
+    # ⑯ 探测/抽样段的阶段墙钟必须传到 wikisource._api（2026-12-28）
+    # ------------------------------------------------------------------
+    # 12-27 把整段 deadline 传进了 `_probe_one`，但 wikisource 的 probe 走
+    # `_subpages → _api` / `_batch_texts → _api`，两条都**没传 deadline**，
+    # `_api` 也不读线程局部的 `current_deadline()` —— 于是 5 次重试 + 递增退避
+    # 照样能跑一两分钟；引擎判了「未验完」，后台线程还攥着连接池不放。
+    # 另一层：`_subpages_raw` / `_batch_texts` 用 `except Exception` 把
+    # BudgetSpent 吞掉，吞成「没有子页面 / 没有正文」→ probe 交回 ok=False。
+    print("\n—— ⑯ 阶段墙钟进 wikisource._api；BudgetSpent 不许被吞 ——")
+    from app.errors import BudgetSpent            # noqa: E402
+    from app.utils import wall_deadline           # noqa: E402
+
+    _old_ws_c3 = WS.get_client
+    _old_ws_t3 = WS.time
+    try:
+        # 正向 A：没有显式 deadline，只有阶段墙钟 → 只发 1 枪并抛 BudgetSpent
+        boom4 = _BoomClient()
+        WS.get_client = lambda *a, **k: boom4      # type: ignore[assignment]
+        raised4 = None
+        try:
+            with wall_deadline(time.time() + 0.05):
+                src._api({"action": "query"}, retries=5)
+        except Exception as e:                     # noqa: BLE001
+            raised4 = e
+        check("★ 阶段墙钟到点抛 BudgetSpent（不是 RuntimeError/超预算）",
+              isinstance(raised4, BudgetSpent),
+              f"抛了 {type(raised4).__name__ if raised4 else None}: {raised4}")
+        check("★ 墙钟生效时只发 1 次请求（5 次重试 + 退避被拦住）",
+              boom4.calls == 1, f"calls={boom4.calls}")
+
+        # 正向 A2：阶段墙钟进来时已过期 → 一个请求都不发、抛 BudgetSpent
+        boom_pre = _BoomClient()
+        WS.get_client = lambda *a, **k: boom_pre   # type: ignore[assignment]
+        raised_pre = None
+        try:
+            with wall_deadline(time.time() - 1):
+                src._api({"action": "query"}, retries=5)
+        except Exception as e:                     # noqa: BLE001
+            raised_pre = e
+        check("★ 已过期的阶段墙钟：一个请求都不发、抛 BudgetSpent",
+              isinstance(raised_pre, BudgetSpent) and boom_pre.calls == 0,
+              f"raised={type(raised_pre).__name__ if raised_pre else None} "
+              f"calls={boom_pre.calls}")
+
+        # 正向 B：显式 deadline 更晚时，取更早的阶段墙钟
+        boom5 = _BoomClient()
+        WS.get_client = lambda *a, **k: boom5      # type: ignore[assignment]
+        raised5 = None
+        try:
+            with wall_deadline(time.time() + 0.05):
+                src._api({"action": "query"}, retries=5,
+                         deadline=time.time() + 30.0)
+        except Exception as e:                     # noqa: BLE001
+            raised5 = e
+        check("★ 显式 deadline 更晚 → 仍按更早的阶段墙钟收手（BudgetSpent）",
+              isinstance(raised5, BudgetSpent) and boom5.calls == 1,
+              f"raised={type(raised5).__name__ if raised5 else None} calls={boom5.calls}")
+
+        # 正向 C：probe 路径（_subpages → _api）原样抛出 BudgetSpent，
+        # 不许被 probe 的 except Exception 转成 ok=False
+        boom6 = _BoomClient()
+        WS.get_client = lambda *a, **k: boom6      # type: ignore[assignment]
+        raised6 = None
+        try:
+            with wall_deadline(time.time() + 0.05):
+                src.probe(WS.BookResult(title="__wall_probe_1228__",
+                                        source="wikisource",
+                                        url="__wall_probe_1228__"))
+        except Exception as e:                     # noqa: BLE001
+            raised6 = e
+        check("★ probe 路径到点抛 BudgetSpent（没吞成 ok=False）",
+              isinstance(raised6, BudgetSpent),
+              f"抛了 {type(raised6).__name__ if raised6 else None}: {raised6}")
+
+        # 正向 C2：_subpages_raw 自己也不许吞 BudgetSpent。只测 probe 端到端
+        # 测不出这条 —— 它被吞后 probe 还会掉进 _batch_texts，第二处也会抛
+        # BudgetSpent，端到端照样绿（反证当场抓到的空转断言）。
+        boom_sub = _BoomClient()
+        WS.get_client = lambda *a, **k: boom_sub   # type: ignore[assignment]
+        raised_sub = None
+        try:
+            with wall_deadline(time.time() + 0.05):
+                src._subpages_raw("__wall_probe_1228_sub__")
+        except Exception as e:                     # noqa: BLE001
+            raised_sub = e
+        check("★ _subpages_raw 不吞 BudgetSpent（否则被误读成「没有子页面」）",
+              isinstance(raised_sub, BudgetSpent),
+              f"抛了 {type(raised_sub).__name__ if raised_sub else None}: {raised_sub}")
+
+        # 正向 D：_batch_texts 不吞 BudgetSpent
+        boom7 = _BoomClient()
+        WS.get_client = lambda *a, **k: boom7      # type: ignore[assignment]
+        raised7 = None
+        try:
+            with wall_deadline(time.time() + 0.05):
+                src._batch_texts(["__wall_probe_1228_page__"])
+        except Exception as e:                     # noqa: BLE001
+            raised7 = e
+        check("★ _batch_texts 不吞 BudgetSpent（原来 except Exception 吞成空串）",
+              isinstance(raised7, BudgetSpent),
+              f"抛了 {type(raised7).__name__ if raised7 else None}: {raised7}")
+
+        # 反向 E：没有阶段墙钟时维持老行为（probe 返回 ok=False，不抛异常）
+        class _NoSleepClock:
+            def __init__(self) -> None:
+                self.offset = 0.0
+
+            def time(self) -> float:
+                return time.time() + self.offset
+
+            def sleep(self, s: float) -> None:
+                self.offset += s
+
+        shim3 = _NoSleepClock()
+        boom8 = _BoomClient()
+        WS.time = shim3                          # type: ignore[assignment]
+        WS.get_client = lambda *a, **k: boom8    # type: ignore[assignment]
+        info8 = src.probe(WS.BookResult(title="__wall_probe_1228b__",
+                                        source="wikisource",
+                                        url="__wall_probe_1228b__"))
+        check("★ 没有阶段墙钟时 probe 仍回 ok=False（别把好路径变成总是抛）",
+              info8.get("ok") is False, str(info8)[:120])
+    finally:
+        WS.time = _old_ws_t3                     # type: ignore[assignment]
+        WS.get_client = _old_ws_c3               # type: ignore[assignment]
+
     print(f"\n{'='*60}\n通过 {ok_n} / 失败 {fail_n}\n")
     return 0 if fail_n == 0 else 1
 
