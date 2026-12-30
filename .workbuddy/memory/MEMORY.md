@@ -3,7 +3,7 @@
 ## 一、复盘纪律
 - 线上日志优先（`~/noveldock/logs/app.log`）。开工第一件事是**探可达性**：
   **「零搜索」有两种，日志里长得一模一样** —— ①没人搜 → "没有新案例"；②实例不可达 → "**没有数据可判**"。
-  11-13 起线上一直不可达（至 12-27 已 46 天，12-17 起 SSH 主机指纹变化/公钥被拒）；恢复后先核 md5=6adaf5a 再补 ship。
+  11-13 起线上一直不可达（至 12-30 已 48 天，12-17 起 SSH 主机指纹变化/公钥被拒）；恢复后先核 md5=6adaf5a 再补 ship。
 - 「0 条」两义分开：**书没有** vs **源挂了**。`search.done` 五格恒等式
   `答+挂+未回+熔断+自限 == 应搜总数`，未回/熔断/自限要点名。`候选=0` 不是唯一形态：`候选>0 确切=0` 同算搜不到。
 - 只读线上；重启交给 `tools/sync_cloud.py`；禁删/禁建/禁续费。收手可以，**不许沉默地收手**（欠多少 `pending` 要写进返回值/日志）。
@@ -48,11 +48,11 @@
 - **httpx timeout 是分操作的不是墙钟**；退避睡眠不认表；**默认超时也是隐形墙钟**。
 - **调度算术按批数算**（7 类/3 并发=3 批 → 38.4s ≫ 25s 必少一类不报错 → `RANKS_FETCH_RETRIES=0`）。
 - **自建索引源在调用方收手下 100% 白跑** → 搜索只读缓存、冷了踢后台（wyshu 0ms→13 条）。核实与下载不能共用一根旋钮（`read_toc(full=…)`）。
-- **「整段 N 秒」必须传到每一跳**（12-18 抽样、12-27 探测同构）：`wall_deadline()` 线程局部墙钟 + `BudgetSpent`。
-  12-27 `probe_all` 只拿 budget 等 wait、`_probe_one` 用 `fast_mode()` 默认 12s 重试不认墙钟 → 超时后台线程仍回写：
-  `probe_all` 先算 deadline 传 `_probe_one(r,deadline)`（`wall_deadline`+`fast_mode(retries=0,timeout=left)`）、`probe_cut` 防晚到、
-  账本 `/未验N`、`Source.probe` 三份实现放行 `BudgetSpent/LocalCooldown`（`except Exception` 会吞成 ok=False）、
-  `verify_samples` 拆「未探测/探测未完成/探测不可用」，只有真未探测才 warn「probe=0」。问：N 传到每个请求了吗？
+- **「整段 N 秒」必须传到每一跳**（12-18 抽样、12-27 探测、12-30 kunnu8 搜索同构）：`wall_deadline()` + `fast_mode(retries=0,timeout=left)`；
+  直接 `get_client().get(...)` 不认 fast_mode，**必须显式传 timeout**（kunnu8 WP REST 原来默认 25s×2 后台线程攥着连接池）。
+- **冷却分两本：搜索限速页只锁搜索接口，不锁书页**（12-30《置身事内》@bqg5555：扇出撞限速页 → 整站冷却 11s →
+  同轮探测库里正主 `LocalCooldown` → 可达=0 可读=0；实测书页 3/3 200/41KB）。`mark_search_blocked/search_cooldown_left`
+  独立一本并在 `_search_one` 发请求前查；整站冷却只留给 403/连接失败/空壳页。判据必须断言**冷却范围**，不只「进了冷却」。
 
 ## 四、并发：缓存 ≠ 去重
 - **同瞬间多人要同一件事**（11-01/22/23）：`searchflight.py` 在飞合并（不是缓存）、`utils.single_flight()`（跑完即摘）。
@@ -101,3 +101,9 @@
 - **Windows 管道 GBK**：UVicorn 横幅 `⇄` 打死进程 → stdio 放宽 errors，判据自造 `PYTHONIOENCODING=gbk`。
 - Git Bash `env -u http_proxy …` 静默 exit=0 → 用 `unset …; …`；Git Bash 参数 `\n` 变 `/n` → 突变脚本写文件用 `chr(10)`。
 - `tools/probe_search.py --local` 是没线上流量时唯一尺子；`schema_error` 单独判，不混进 0 条。
+- **沙箱批量删除守卫会误杀 ship**（12-29）：单次 Bash 工具调用内子进程累计删到第 50 个文件即 SystemExit(1)
+  （`CODEBUDDY_SAFE_DELETE_BULK_STATE_DIR`/`CODEBUDDY_TOOL_CALL_ID`，threshold=50 scope=turn）。
+  表现 = mutate 的 `chain`/`残留` 突然「基线红：[]」（空 ✗ 列表 = 子进程没打 ✗ 就死了），日志尾有
+  `sitecustomize.py _check_bulk_delete_guard` 栈。**单跑 `test_ship_chain.py`/`mutate.py chain 残留` 全绿 = 基建红**，
+  别改产品；不是每次都会撞（取决于当次 ship 前删了多少）。
+
