@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))
 
 import app.sources.wikisource as WS  # noqa: E402
 import app.sources.wyshu as WY  # noqa: E402
+import app.sources.kunnu8 as KN  # noqa: E402
 from app.utils import current_timeout  # noqa: E402
 
 ok_n = 0
@@ -611,6 +612,95 @@ def main() -> int:
     finally:
         WS.time = _old_ws_t3                     # type: ignore[assignment]
         WS.get_client = _old_ws_c3               # type: ignore[assignment]
+
+    # ------------------------------------------------------------------
+    # ⑰ kunnu8 搜索两通路共用整段墙钟（2026-12-30）
+    # ------------------------------------------------------------------
+    # 12-29 欠账：kunnu8.search 两条通路都没上限 —— `fetch_text(..., retries=1)`
+    # 不在 fast_mode 里（默认 25s×2），WP REST `get_client().get(...)` 没传
+    # timeout（再 25s）。今天《青叶灵异事务所》账本 `未回=1(kunnu8)`：引擎 6s
+    # 收手了，后台线程还攥着连接池继续打。
+    print("\n—— ⑰ kunnu8 搜索两通路共用整段墙钟 ——")
+    from app.utils import current_deadline          # noqa: E402
+
+    _old_kn_fetch = KN.fetch_text
+    _old_kn_client = KN.get_client
+    _old_kn_time = KN.time
+
+    class _Clock:
+        def __init__(self) -> None:
+            self.offset = 0.0
+
+        def time(self) -> float:
+            return time.time() + self.offset
+
+        def sleep(self, s: float) -> None:
+            self.offset += s
+
+    class _JsonResp:
+        def __init__(self, items):
+            self._items = items
+
+        def json(self):
+            return self._items
+
+    class _RecClient:
+        def __init__(self, items):
+            self.kw: list[dict] = []
+            self.items = items
+
+        def get(self, url, **kw):
+            self.kw.append(kw)
+            return _JsonResp(self.items)
+
+    ksrc = KN.Kunnu8Source()
+    try:
+        # A. 正常路径：通路 1 在墙面墙钟/短超时里跑；通路 2 拿到有限 timeout
+        ck_ok = _Clock()
+        KN.time = ck_ok                          # type: ignore[assignment]
+        seen = {"dl": [], "to": []}
+
+        def _ok_fetch(url, **kw):
+            seen["dl"].append(current_deadline())
+            seen["to"].append(current_timeout())
+            return ('<a href="https://www.kunnu8.com/xiongdi/">兄弟</a>',)
+
+        KN.fetch_text = lambda url, **kw: _ok_fetch(url, **kw)[0]
+        rec = _RecClient([{"subtype": "post", "title": "第1章 活着",
+                           "url": "https://www.kunnu8.com/huozhe/123.htm"}])
+        KN.get_client = lambda *a, **k: rec          # type: ignore[assignment]
+        got = ksrc.search("兄弟")
+        check("★ 通路 1 在 fast_mode 里跑（timeout=SEARCH_BUDGET）",
+              seen["to"] and seen["to"][0] == KN.SEARCH_BUDGET,
+              f"timeout={seen['to']}")
+        check("★ 通路 1 带着整段墙钟（到点 fetch_text 会夹剩余预算）",
+              seen["dl"] and isinstance(seen["dl"][0], float),
+              f"deadline={seen['dl']}")
+        check("★ 通路 2 的 get 传了有限 timeout（不是客户端默认 25s）",
+              rec.kw and isinstance(rec.kw[0].get("timeout"), (int, float))
+              and 0 < rec.kw[0]["timeout"] <= KN.SEARCH_BUDGET,
+              f"kw={rec.kw}")
+        check("★ 正常路径两条通路的结果都回来了（别把好路径掐死）",
+              len(got) == 2, f"got={[b.url for b in got]}")
+
+        # B. 通路 1 把整段墙钟吃光 → 通路 2 一个请求都不发
+        ck_full = _Clock()
+        KN.time = ck_full                        # type: ignore[assignment]
+
+        def _eat_all(url, **kw):
+            ck_full.sleep(KN.SEARCH_BUDGET + 0.3)
+            return ""
+
+        KN.fetch_text = _eat_all
+        rec2 = _RecClient([])
+        KN.get_client = lambda *a, **k: rec2         # type: ignore[assignment]
+        _ = ksrc.search("不存在")
+        check("★ 墙钟吃光后 WP REST 补量一枪不发（以前照发还再等 25s）",
+              len(rec2.kw) == 0, f"calls={len(rec2.kw)}")
+    finally:
+        KN.fetch_text = _old_kn_fetch              # type: ignore[assignment]
+        KN.get_client = _old_kn_client             # type: ignore[assignment]
+        KN.time = _old_kn_time                     # type: ignore[assignment]
 
     print(f"\n{'='*60}\n通过 {ok_n} / 失败 {fail_n}\n")
     return 0 if fail_n == 0 else 1

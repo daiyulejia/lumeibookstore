@@ -162,6 +162,69 @@ def cooldown_clear() -> None:
     """手动解除所有冷却（用户说「我等不及了」时用）。"""
     with _cooldown_lock:
         _cooldown.clear()
+    with _search_cooldown_lock:
+        _search_cooldown.clear()
+
+
+# ---------------------------------------------------------------------------
+# 搜索冷却：只锁「搜索接口」，不锁书页/章节页（2026-12-30）
+# ---------------------------------------------------------------------------
+# 站方的限速页嘴上说的是**搜索**：「两次搜索的间隔时间不得少于 30 秒」
+# （杰奇）/「要求间隔 10 秒」（bqg5555 等）。管的是 `/search/` 这类接口，
+# 书详情页、目录页、章节页照常开 —— 实测 `www.bqg5555.com/xs/b3894546/`
+# 在被判返回限速页的同一分钟里连开 3 次都是 200 / 41KB。
+#
+# 旧实现把搜索限速页塞进上面那本 `_cooldown`（整站封锁）：同一轮搜索的
+# 扇出去问了该站的搜索接口、撞了限速 → 整站被锁 11~31 秒 → 紧接着探测
+# 来源库里**该站唯一那本正主**时 `cooldown_left(url)>0` → 一个请求都不发
+# → `可达=0 可读=0`（《置身事内》@www.bqg5555.com，2026-12-30 09:08：
+# 5 分钟后同一本书同一代码 3.1s 可读=1）。搜索限速与书页能不能开是两件事，
+# 冷却也得分成两本：这一本只给 `RegistrySource._search_one` 读。
+_search_cooldown: dict[str, float] = {}
+_search_cooldown_lock = threading.Lock()
+
+
+def _cooldown_host(target: str) -> str:
+    """`cooldown_left` / `mark_*` 的入参可以是 URL，也可以直接是 host。"""
+    t = (target or "").strip()
+    if not t:
+        return ""
+    if "://" in t:
+        return host_of(t)
+    return t.lower()
+
+
+def mark_search_blocked(target: str, seconds: float = 30.0, why: str = "") -> None:
+    """把「这个站点的**搜索接口**」冷却一段时间（书页/章节页不受影响）。"""
+    host = _cooldown_host(target)
+    if not host:
+        return
+    with _search_cooldown_lock:
+        _search_cooldown[host] = max(_search_cooldown.get(host, 0.0),
+                                     time.time() + seconds)
+    logger.info("域名 %s 进入搜索冷却 %.0fs%s", host, seconds,
+                f"（{why}）" if why else "")
+
+
+def search_cooldown_left(target: str) -> float:
+    """这个站点的搜索接口还剩多少秒冷却；0 表示可以问。"""
+    host = _cooldown_host(target)
+    if not host:
+        return 0.0
+    with _search_cooldown_lock:
+        until = _search_cooldown.get(host, 0.0)
+        if until <= time.time():
+            _search_cooldown.pop(host, None)
+            return 0.0
+        return until - time.time()
+
+
+def search_cooldowns() -> dict[str, float]:
+    """当前处于「搜索冷却」的域名 → 剩余秒数（给前端/诊断用）。"""
+    now = time.time()
+    with _search_cooldown_lock:
+        return {h: round(t - now, 1)
+                for h, t in _search_cooldown.items() if t > now}
 
 
 def _guard_redirect(request: httpx.Request) -> None:

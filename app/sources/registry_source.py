@@ -51,7 +51,8 @@ from ..models import Book, BookResult, Chapter
 # 剥 SEO 尾巴）。用裸 `in` 比对会把「三體」「《三体》（全集）」判成不匹配。
 from ..relevance import kw_terms, normalize as _norm
 from ..utils import (deadline_passed, fast_mode, fetch_text, host_of,
-                     mark_blocked, normalize_title)
+                     mark_search_blocked, normalize_title,
+                     search_cooldown_left)
 from .base import Source, tidy_content
 
 logger = logging.getLogger("novel.registry_source")
@@ -400,6 +401,12 @@ class RegistrySource(Source):
 
         t_start = time.time()
         try:
+            # 站方说「隔 N 秒**再搜**」管的是搜索接口；这 11~31 秒里书页/章节页
+            # 仍然能开（2026-12-30 实测 bqg5555 书页 3/3 200/41KB），所以只跳过
+            # 搜索、不动整站冷却。冷却期还来问搜索 = 白发一枪还撞同一张限速页。
+            _cd_left = search_cooldown_left(host)
+            if _cd_left > 0:
+                raise LocalCooldown(_cd_left, host)
             with fast_mode(retries=0, timeout=SEARCH_SITE_TIMEOUT):
                 if method == "post":
                     # POST 搜索：URL 不带关键词，关键词在请求体里
@@ -559,8 +566,12 @@ class RegistrySource(Source):
             # 走 `LocalCooldown` → 账本记 `自限=`（11-16 已分好类，不会被
             # 当成"源挂了"）。认不出秒数时给 30 秒 —— 那是这类弹窗最常见
             # 的档位，宁可少问一次，也别按秒级去撞。
-            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),
-                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")
+            # ⚠ 只锁**搜索接口**（2026-12-30）：原来用 `mark_blocked` 把整站锁
+            #   11~31 秒，连书页一起挡 —— 同一轮搜索随后探测来源库里该站的
+            #   正主时 `cooldown_left>0` → 可达=0 → 整本 0 可读（《置身事内》
+            #   @www.bqg5555.com）。限速页限的是「搜索间隔」，书页照常开。
+            mark_search_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),
+                                why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")
             return []
 
         # ---- 「抽到一屏链接、却一条都不含关键词」是哪种 0 条？（2026-11-18）----

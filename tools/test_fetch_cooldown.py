@@ -251,6 +251,8 @@ def main() -> int:
         ROOT = _P(__file__).resolve().parent.parent
         missing: list[str] = []
         sites = 0
+        # 2026-12-30：搜索限速页的冷却拆成 `mark_search_blocked`（只锁搜索接口，
+        # 不锁书页）。它也是冷却入口，同样必须写 `why=`，不然闸门漏一半。
         for f in sorted((ROOT / "app").rglob("*.py")):
             try:
                 tree = ast.parse(f.read_text(encoding="utf-8", errors="replace"))
@@ -261,7 +263,7 @@ def main() -> int:
                     continue
                 fn = node.func
                 name = getattr(fn, "id", None) or getattr(fn, "attr", None)
-                if name != "mark_blocked":
+                if name not in ("mark_blocked", "mark_search_blocked"):
                     continue
                 sites += 1
                 if not any(k.arg == "why" for k in node.keywords):

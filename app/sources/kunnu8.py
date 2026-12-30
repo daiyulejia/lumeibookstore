@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import re
 import logging
+import time
 from urllib.parse import quote, urljoin, urlparse
 
 from ..models import Book, BookResult, Chapter
-from ..utils import get_client, fetch_text, clean_text, cached, html_to_text, html_unescape
+from ..utils import (get_client, fetch_text, clean_text, cached, fast_mode,
+                     html_to_text, html_unescape, wall_deadline,
+                     current_timeout)
 from .base import Source
 
 logger = logging.getLogger("novel.kunnu8")
@@ -25,6 +28,17 @@ logger = logging.getLogger("novel.kunnu8")
 SITE = "https://www.kunnu8.com"
 API_SEARCH = f"{SITE}/wp-json/wp/v2/search"
 TOC_TTL = 600
+
+# 一次 search() 两条通路的**整段**墙钟上限（秒）。
+# 为什么非有不可（2026-12-30，结清 12-29 欠账）：两条通路原先都没上限 ——
+#   ① 通路 1 `fetch_text(..., retries=1)` 不在 fast_mode 里：默认 timeout=None
+#      → 用 httpx 客户端默认 25s/次 ×2 次尝试；
+#   ② 通路 2 `get_client().get(...)` 没传 timeout、不认线程局部墙钟 → 再 25s。
+# 串起来最坏 75s。引擎 6s 收手、判它「未回=1(kunnu8)」，可后台线程还攥着
+# 连接池继续打（今天《青叶灵异事务所》账本就是 `未回=1(kunnu8)`）；更糟的是
+# 它和「站慢」长得一模一样，复盘分不出是我方没给时限还是站真慢。
+# 有了整段墙钟：搜不动就在 SEARCH_BUDGET 内收手，另一条通路也不再白发。
+SEARCH_BUDGET = 6.0
 
 # 正文段落过滤：页眉页脚、导航、评论区、版权声明等
 CONTENT_FILTER = re.compile(
@@ -173,11 +187,17 @@ class Kunnu8Source(Source):
         书籍根路径（/saye/122048.htm → /saye/），同一本书只留一条。
         """
         books: dict[str, BookResult] = {}
+        deadline = time.time() + SEARCH_BUDGET
 
         # —— 通路 1：站内搜索页，拿干净的书籍条目 ——
         try:
-            html = fetch_text(f"{SITE}/search/{quote(keyword, encoding='utf-8')}",
-                              retries=1)
+            # 整段墙钟传给 fetch_text 的每次尝试（12-18 定下的规矩：
+            # 「整段 N 秒」要传到每一跳）；单次 timeout 也夹在 SEARCH_BUDGET 内。
+            with wall_deadline(deadline), fast_mode(retries=0,
+                                                   timeout=SEARCH_BUDGET):
+                html = fetch_text(
+                    f"{SITE}/search/{quote(keyword, encoding='utf-8')}",
+                    retries=1)
             for m in re.finditer(
                 r'<a[^>]+href="' + re.escape(SITE) + r'/([A-Za-z0-9_-]{2,30})/"[^>]*>([^<]{2,40})</a>',
                 html,
@@ -194,15 +214,25 @@ class Kunnu8Source(Source):
             logger.info("站内搜索页失败: %s", e)
 
         # —— 通路 2：WP REST API，补章节命中的书 ——
-        try:
-            r = get_client().get(
-                API_SEARCH, params={"search": keyword, "per_page": 20}
-            )
-            items = r.json()
-        except Exception as e:  # noqa: BLE001
-            self.note_error(e)
-            logger.info("WP 搜索失败: %s", e)
+        # 通路 1 已经把整段墙钟吃光就不发这一枪（以前它照发不误、再 25s）。
+        left = deadline - time.time()
+        if left <= 0.2:
+            logger.info("kunnu8 搜索两通路共用 %.1fs 预算已用完，"
+                        "WP REST 补量不发了（不是站挂了）", SEARCH_BUDGET)
             items = []
+        else:
+            try:
+                _t = current_timeout()
+                _to = min(left, _t) if _t else left
+                with wall_deadline(deadline), fast_mode(retries=0, timeout=_to):
+                    r = get_client().get(
+                        API_SEARCH, params={"search": keyword, "per_page": 20},
+                        timeout=_to)
+                items = r.json()
+            except Exception as e:  # noqa: BLE001
+                self.note_error(e)
+                logger.info("WP 搜索失败: %s", e)
+                items = []
 
         if isinstance(items, list):
             for it in items:

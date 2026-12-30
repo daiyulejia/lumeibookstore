@@ -141,6 +141,7 @@ SAMPLE_TEST = ROOT / "tools" / "test_sample_truth.py"
 # 串行无上限，卡住时能把整轮搜索拖满 20s（见 tools/test_source_budget.py ⑥~⑩）
 WYSHU = ROOT / "app" / "sources" / "wyshu.py"
 WIKISOURCE = ROOT / "app" / "sources" / "wikisource.py"
+KUNNU8 = ROOT / "app" / "sources" / "kunnu8.py"
 # 收手判据不许被噪声骗（tools/test_search_recall.py）
 RECALL_TEST = ROOT / "tools" / "test_search_recall.py"
 # 目录识别：slug 章节 id / 散文集目录（tools/test_toc_anchor.py）
@@ -1575,6 +1576,33 @@ MUTATIONS: list[Mutation] = [
              '            self.note_error(RuntimeError("索引为空：分类页全部抓取失败"))',
              "            pass",
              BUDGET_SRC_TEST),
+    # ---- kunnu8 搜索两通路无上限（2026-12-30，结清 12-29 欠账）----
+    # ① 通路 1 不吃 fast_mode/墙钟 → 退回 fetch_text 默认 25s×2；
+    # ② 通路 2 不传 timeout → 客户端默认 25s；
+    # ③ 墙钟吃光了照发通道 2。
+    Mutation("源墙钟", "kunnu8 通路 1 不吃墙钟/短超时（退回默认 25s×2）",
+             KUNNU8,
+             "            with wall_deadline(deadline), fast_mode(retries=0,\n"
+             "                                                   timeout=SEARCH_BUDGET):\n"
+             "                html = fetch_text(",
+             "            if True:\n"
+             "                html = fetch_text(",
+             BUDGET_SRC_TEST),
+    Mutation("源墙钟", "kunnu8 通路 2 不传 timeout（退回客户端默认 25s）",
+             KUNNU8,
+             "                    r = get_client().get(\n"
+             '                        API_SEARCH, params={"search": keyword, "per_page": 20},\n'
+             "                        timeout=_to)",
+             "                    r = get_client().get(\n"
+             '                        API_SEARCH, params={"search": keyword, "per_page": 20})',
+             BUDGET_SRC_TEST),
+    Mutation("源墙钟", "kunnu8 墙钟吃光了照发 WP REST（两通路共用预算形同虚设）",
+             KUNNU8,
+             "        if left <= 0.2:\n"
+             '            logger.info("kunnu8 搜索两通路共用 %.1fs 预算已用完，"',
+             "        if left <= -999:\n"
+             '            logger.info("kunnu8 搜索两通路共用 %.1fs 预算已用完，"',
+             BUDGET_SRC_TEST),
 
     # ---- 探针墙钟：wikisource._api 不认阶段墙钟 + BudgetSpent 被吞（2026-12-28）----
     # 12-27 把整段 deadline 传进 `_probe_one`，但 wikisource 的 probe 走
@@ -2320,12 +2348,13 @@ MUTATIONS: list[Mutation] = [
              REGSRC_TEST),
     Mutation("限速页", "判出限速却不收手（照旧往下记账，等于没判）",
              REGSRC,
-             # 2026-12-06 重锚：`mark_blocked` 多了一个 `why`（冷却日志要说清原因）。
-             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
-             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")\n'
+             # 2026-12-30 重锚：搜索限速页改用 `mark_search_blocked`（只锁搜索
+             # 接口，不锁书页 —— 见下面 搜索冷却 组）。
+             "            mark_search_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
+             '                                why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")\n'
              "            return []",
-             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
-             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")',
+             "            mark_search_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
+             '                                why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")',
              REGSRC_TEST),
     # 2026-11-29 线上主线：`www.axxsw.net` 回的是 59 字节的
     #   <script>alert("搜索间隔: 30 秒");window.history.go(-1);</script>
@@ -2345,9 +2374,10 @@ MUTATIONS: list[Mutation] = [
              REGSRC_TEST),
     Mutation("限速页", "站方说了「隔 30 秒」，我们照旧立刻再撞",
              REGSRC,
-             # 2026-12-06 重锚（`why=` 参数让这条调用变成两行）。
-             "            mark_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
-             '                         why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")\n',
+             # 2026-12-30 重锚：搜索限速页改用 `mark_search_blocked`（只锁搜索
+             # 接口，不锁书页 —— 见下面 搜索冷却 组）。
+             "            mark_search_blocked(url, min(max(5.0, float(_wait or 30) + 1.0), 120.0),\n"
+             '                                why=f"站回了限速页（要求间隔 {_wait or 30} 秒）")\n',
              "",
              REGSRC_TEST),
     Mutation("限速页", "扇出排序不扣被限速的轮次（它凭历史 ok 永远排最前、永远白打）",
@@ -2373,6 +2403,29 @@ MUTATIONS: list[Mutation] = [
              "_FOURTH = re.compile(r\"搜索间隔 (\\\\d+) 秒\")\n"
              "_BUSY_MARKERS = (",
              LEDGER_TEST),
+
+    # ---------- 搜索限速冷却只锁搜索接口，不锁书页（2026-12-30）----------
+    # 《置身事内》@www.bqg5555.com：同一轮搜索的扇出把 bqg5555 的搜索打成
+    # 限速页 → 旧实现 `mark_blocked` 整站锁 11s → 紧接着探测来源库正主时
+    # `cooldown_left>0` → 一个请求都不发 → `可达=0 可读=0`（实测书页 3/3 200）。
+    # 两条突变：① 冷却又写回整站（书页被挡）；② 冷却期不再拦搜索（照旧撞）。
+    Mutation("搜索冷却", "搜索限速冷却又写回整站封锁（同站书页被一起挡掉）",
+             UTILS,
+             "    with _search_cooldown_lock:\n"
+             "        _search_cooldown[host] = max(_search_cooldown.get(host, 0.0),\n"
+             "                                     time.time() + seconds)",
+             "    with _cooldown_lock:\n"
+             "        _cooldown[host] = max(_cooldown.get(host, 0.0), time.time() + seconds)",
+             REGSRC_TEST),
+    Mutation("搜索冷却", "搜索冷却期内不拦搜索（照旧白发一枪撞同一张限速页）",
+             REGSRC,
+             "            _cd_left = search_cooldown_left(host)\n"
+             "            if _cd_left > 0:\n"
+             "                raise LocalCooldown(_cd_left, host)",
+             "            _cd_left = search_cooldown_left(host)\n"
+             "            if False:\n"
+             "                raise LocalCooldown(_cd_left, host)",
+             REGSRC_TEST),
 
     # ---------- 同一件事的第二份副本 + 「限速页都很短」这个假设（2026-11-30）---------
     # 今天查出来的形态：两份判据的**盲区不在同一处** ——

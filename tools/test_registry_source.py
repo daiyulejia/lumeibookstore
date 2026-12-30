@@ -681,6 +681,7 @@ def main() -> int:
             "jslock.example.com", {"search_tpl": "/?s={kw}"}, "不存在的书")
         _jl = R.known_site("jslock.example.com")
         _cd = _util.cooldowns()
+        _scd = _util.search_cooldowns()
     finally:
         RS.fetch_text = real_fetch
         _util.cooldown_clear()
@@ -690,9 +691,16 @@ def main() -> int:
     check("★ 它记进了 search_busy（原来这条路只有一行 debug，线上查不出来）",
           int(_jl.get("search_busy") or 0) >= 1,
           f"busy={_jl.get('search_busy')}")
-    check("★ 站方要求的 30 秒真的被遵守（该域名进了本地冷却）",
-          "jslock.example.com" in _cd and _cd["jslock.example.com"] >= 25,
-          f"冷却={_cd}")
+    check("★ 站方要求的 30 秒真的被遵守（该域名进了搜索冷却）",
+          "jslock.example.com" in _scd and _scd["jslock.example.com"] >= 25,
+          f"搜索冷却={_scd}")
+    # 2026-12-30 主线：限速页限的是「搜索间隔」，书页/章节页照常开。
+    # 旧实现把它记进整站 `_cooldown` → 同轮探测该站库中正主时一个请求都不发
+    # → `可达=0 可读=0`（《置身事内》@www.bqg5555.com 实测）。
+    check("★ 限速冷却**不**锁整站（书页/章节页不被挡）",
+          _util.cooldown_left("https://jslock.example.com/book/1.html") == 0
+          and "jslock.example.com" not in _cd,
+          f"整站冷却={_cd}")
 
     # ---- 13c. 第三种写法：**只说"慢了"、不写秒数**（2026-11-30）----
     # 为什么需要这一组：13 组喂的是「间隔时间不得少于 30 秒」——
@@ -717,17 +725,58 @@ def main() -> int:
         RS.RegistrySource()._search_one(
             "slow.example.com", {"search_tpl": "/?s={kw}"}, "不存在的书")
         _sw = R.known_site("slow.example.com")
-        _cd2 = _util2.cooldowns()
+        _cd2 = _util2.search_cooldowns()
     finally:
         RS.fetch_text = real_fetch
         _util2.cooldown_clear()
     check("★ 不写秒数也要按默认档退避（不是立刻再撞）",
           "slow.example.com" in _cd2 and _cd2["slow.example.com"] >= 5,
-          f"冷却={_cd2}")
+          f"搜索冷却={_cd2}")
     check("★ 并且一分形态失败都不记（它仍是活站）",
           int(_sw.get("search_shape") or 0) == 0
           and int(_sw.get("search_miss") or 0) == 0,
           f"shape={_sw.get('search_shape')} miss={_sw.get('search_miss')}")
+
+    # ---- 13d. 搜索冷却期内：真的不再发搜索请求，但书页照样能探（2026-12-30）----
+    # 回放《置身事内》现场：扇出把 bqg5555 的搜索打成限速页 → 冷却 11s →
+    # 同一轮探测来源库命中 www.bqg5555.com/xs/b3894546/ 时被判 LocalCooldown
+    # → 可达=0 / 可读=0（5 分钟后同代码 3.1s 可读=1）。
+    # 这里钉三件事：① 冷却期第二轮搜索 0 请求且记 blocked；② 书页不被冷却挡；
+    # ③ 探测入口读同一本 `cooldown_left`，所以库中书这一轮能开出目录。
+    R.note_site("thrcool.example.com", ok=True, search_tpl="/?s={kw}")
+    R.flush()
+    _util3 = __import__("app.utils", fromlist=["utils"])
+    _util3.cooldown_clear()
+    _calls = {"n": 0}
+
+    def _counting_fetch(url, **kw):
+        _calls["n"] += 1
+        return (busy_page, url)
+
+    RS.fetch_text = _counting_fetch
+    try:
+        _src = RS.RegistrySource()
+        _t = RS._SiteTally(asked=1, probation=0, parked=0)
+        _src._search_one("thrcool.example.com",
+                         {"search_tpl": "/?s={kw}"}, "第一本")
+        _after_first = _calls["n"]
+        _got2 = _src._search_one("thrcool.example.com",
+                                 {"search_tpl": "/?s={kw}"}, "第二本", tally=_t)
+        _after_second = _calls["n"]
+    finally:
+        RS.fetch_text = real_fetch
+        _util3.cooldown_clear()
+
+    check("★ 限速后的第二轮搜索一个请求都不发（不再白撞同一张限速页）",
+          _after_first >= 1 and _after_second == _after_first,
+          f"请求数 {_after_first}→{_after_second}")
+    check("★ 被搜索冷却挡住的站记进 blocked（账本才写得出 自限=）",
+          "thrcool.example.com" in _t.blocked and _got2 == [],
+          f"blocked={_t.blocked} got={_got2}")
+    check("★ 同一时刻该站书页/章节页不受搜索冷却影响（_lib_unusable 才会放行）",
+          _util3.cooldown_left("https://thrcool.example.com/xs/1/") == 0
+          and _util3.cooldown_left("https://thrcool.example.com/xs/1/2.html") == 0,
+          f"整站冷却={_util3.cooldowns()}")
 
     # `_order_sites`：被限速的轮次要扣掉，否则它永远排在最前面、
     # 每轮第一个被问、每轮只回一张限速页。
