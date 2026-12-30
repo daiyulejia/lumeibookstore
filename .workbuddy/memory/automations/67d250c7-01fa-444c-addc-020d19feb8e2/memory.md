@@ -995,3 +995,23 @@
 - 端到端 8123 重启后：快穿·繁花 1/1/1 3.7s；三体 3/3 可读 3.3s。
 - ship logs/ship-1227.log 43m53s：静态 58 + 真机 24 全绿，[3/4] SSH 同步失败 → 未部署（线上仍 6adaf5a）；
   commit a0441f2 已推 main。欠账：实例 46 天不可达+SSH 拒，恢复后核 md5 补 ship；老账不变。
+
+## 2026-12-30（第五十六跑）
+- 线上第 48 天不可达（curl 12s http=000；SSH Permission denied publickey）→ 写「没有数据可判」；
+  本地 search.start=0 → 无真实流量，known-missing 不新增。
+- 隔离库 logs/registry-1230.json + 8123 当前代码探针 24 本：命中 23/24、可读 21/24；0 可读三本
+  《置身事内》（今日主线）、《我们仨》（kunnu8 空壳已知）、《虞运》（tadu 退池中已知）。
+- 主线《置身事内》@www.bqg5555.com `可达=0 可读=0 冷却1`：同轮搜索扇出撞搜索限速页 →
+  registry_source 用 mark_blocked 整站冷却 11s → 紧接着探测库中正主 LocalCooldown（0 请求）；
+  实测该站书页同分钟 3/3 200/41KB（限速只管搜索接口）。修：utils 新增 mark_search_blocked /
+  search_cooldown_left / search_cooldowns（只锁搜索），registry_source 限速分支改写搜索冷却 +
+  _search_one 头部查冷却抛 LocalCooldown（照旧记 自限）。
+- 副线（12-29 欠账④）：kunnu8.search 两通路无上限 → SEARCH_BUDGET=6s 整段墙钟 + fast_mode +
+  WP REST 有限 timeout，墙钟吃光不发第二枪；实网 1.30s/9 条。
+- 判据：test_registry_source 86/0（13b/13c 改查搜索冷却 + 不锁整站/冷却期 0 请求/blocked/书页不受影响），
+  test_fetch_cooldown ⑦ 闸门纳入 mark_search_blocked，test_source_budget ⑰ 5 项（64/0）；反证
+  搜索冷却 2/2、限速页 9/9、源墙钟 11/11 全抓。
+- ship logs/ship-1230.log 35m27s：静态 58 套 57 绿，mutate 被沙箱批量删除守卫杀掉子进程 →
+  7 条「基线红：[]」（chain×6 + 残留×1，同 12-29 基建红）；单跑 chain 6/6、残留 1/1 绿。
+  停在 [1/4] → 未部署（线上本就不可达），commit 1e4a8f2 + 6bae456 已 push。
+- 日报 docs/search-review/2026-12-30.md；欠账：实例 48 天不可达；大奉 19.4s 未复现；老账不变。
