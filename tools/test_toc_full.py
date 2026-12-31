@@ -900,6 +900,66 @@ def main() -> int:
     finally:
         _D6.registry.find_books = _old_fb6
 
+    # ---- D7. 配置源 fast 目录短缓存（2026-12-31）----
+    # 现场（8123 当前代码探针，24 本）：《诡秘之主》《鬼吹灯》@www_xbiquge.info
+    # 每本都 `无结论(阶段预算用尽（未验完）)`；日志同一轮里
+    # `目录兜底：…/0/106/ 合并分页后 312 章` 紧接着又一行 `412 章` ——
+    # verify 刚花 3~4s 跟完 3 页分页，抽样紧接着**又爬一遍同一个地址**
+    # （fast 路径不缓存），抽样单本预算 4.5s 被重爬吃光。
+    print("\n── D7：配置源 fast 目录短缓存（同一轮 verify→sample 只爬一次）──")
+    from app.models import BookResult as _BR7
+    from app.utils import cache_clear as _cc7
+
+    _cc7("tocfast:")
+    _B7 = "https://t.test/0/95/"
+
+    def _pg7(n: int) -> str:
+        _links = "".join(
+            f'<a href="/0/95/{i}.html">第{i}章 喵</a>' for i in range(1, n + 1))
+        return f'<html><body><div id="list">{_links}</div></body></html>'
+
+    _chap7 = ("<html><body><div id='content'>"
+              + "主角推开了那扇门。" * 30 + "</div></body></html>")
+    _st7 = {"book_calls": 0}
+    _calls7: list[str] = []
+
+    def _fake7(url, **kw):
+        u = url.split("#")[0]
+        if u == _B7:
+            _st7["book_calls"] += 1
+            # 第 1 次（fast）给 10 章，第 2 次（full）给整本 20 章 ——
+            # 下载必须拿到后者，不能被 fast 残缓存顶替
+            return _pg7(10) if _st7["book_calls"] == 1 else _pg7(20)
+        if u == "https://t.test/0/95/2.html":
+            _calls7.append(u)
+            return _chap7
+        raise RuntimeError(f"假网络里没有 {u}")
+
+    _old_cf7, _old_wf7 = C.fetch_text, W.fetch_text
+    C.fetch_text = _fake7
+    W.fetch_text = _fake7
+    try:
+        _C7 = C.ConfiguredSource({
+            "name": "_toc_cfg7",
+            "base_url": "https://t.test/",
+            "content_re": r"<div id='content'>([\s\S]*?)</div>"})
+        _r7 = _BR7(title="长书", source="_toc_cfg7", url=_B7)
+        _i7 = _C7.probe(_r7)
+        _s7 = _C7.sample(_r7)
+        check("probe→sample 同一轮只爬一次目录（第二次读走短缓存）",
+              _st7["book_calls"] == 1, f"book_calls={_st7['book_calls']}")
+        check("…抽样只多发 1 次章节请求、且真验出正文（不再被重爬吃光预算）",
+              bool(_i7.get("ok")) and _s7.get("ok") is True
+              and int(_s7.get("chars") or 0) >= 120 and len(_calls7) == 1,
+              f"probe={_i7} sample={_s7} chapter_reqs={len(_calls7)}")
+        _ch7 = _C7.get_chapters(_r7)
+        check("反证：下载（full=True）绕过 fast 缓存，重新爬到整本 20 章",
+              _st7["book_calls"] == 2 and len(_ch7) == 20,
+              f"book_calls={_st7['book_calls']} 章={len(_ch7)}")
+    finally:
+        C.fetch_text, W.fetch_text = _old_cf7, _old_wf7
+        _cc7("tocfast:")
+
     print("\n" + "=" * 62)
     print(f"通过 {_passed} · 失败 {len(_fail)}")
     for f in _fail:

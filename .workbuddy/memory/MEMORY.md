@@ -88,6 +88,9 @@
   `site.ungated`、到期自动回池）；engine 三个抽样落点统一 `note_sample_outcome`；
   书账 `known_book` 看不见塔读这类搜出来、从未进库的书页。无结论/本地冷却不记站账。
 - 收手判据含另一线程产出（12-17）与源预算让路（11-25 `not _wait_honored`）；`streamed/kept` 双门槛老账未动。
+- **配置源 fast 目录必须短缓存且独立于整本缓存**（12-31 xbiquge）：verify 刚爬完 3 页分页，抽样
+  `read_toc(fast)` 又爬一遍 → 4.5s 单本预算吃光 `无结论(阶段预算用尽)`；`tocfast:` 60s 缓存，
+  绝不写 `toc:`（否则下载拿残目录）。
 - **目录清洗按列表长度分了岔**（12-23 塔读长书 394→393）：同模板组里「书名/免费阅读」按钮
   （`/book/<id>/1/?isfirstpart=true`）在长书混成第 1 章；`_build_chapters` 留 `_raw` 原始锚文本
   （清洗会把单独「免费阅读」洗成空串），`_drop_toc_buttons` 只剔无章号+导航词/书名的条目（上架公告/番外保留）。

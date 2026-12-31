@@ -402,6 +402,20 @@ MUTATIONS: list[Mutation] = [
              '            return toc, base, m_why or "这个站的目录分了页，还有几页没跟完，可能只含部分章节"\n',
              "",
              TOC_TEST),
+    # 2026-12-31：配置源 fast 目录不缓存 → verify 刚爬完 3 页分页，抽样又爬一遍
+    # → 4.5s 单本抽样预算被重爬吃光，「阶段预算用尽（未验完）」。
+    Mutation("toc", "配置源 fast 目录不回缓存（verify→sample 同一轮重爬一遍）",
+             CONF,
+             "        data = self._fast_detail(result)\n"
+             '        if data.get("title"):',
+             "        data = self._load_detail(result, fast=True)\n"
+             '        if data.get("title"):',
+             TOC_TEST),
+    Mutation("toc", "配置源 fast 目录写进整本缓存（下载拿到只跟 3 页的残目录）",
+             CONF,
+             '            f"tocfast:{self.name}:{result.url}",',
+             '            f"toc:{self.name}:{result.url}",',
+             TOC_TEST),
 
     # ---------------- Chrome 启动器（tools/test_chrome_launcher.py）----------------
     # ⚠ 这条要**复现旧代码的判断顺序**（先看进程活不活、再看端口文件），

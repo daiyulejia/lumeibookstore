@@ -1015,3 +1015,18 @@
   7 条「基线红：[]」（chain×6 + 残留×1，同 12-29 基建红）；单跑 chain 6/6、残留 1/1 绿。
   停在 [1/4] → 未部署（线上本就不可达），commit 1e4a8f2 + 6bae456 已 push。
 - 日报 docs/search-review/2026-12-30.md；欠账：实例 48 天不可达；大奉 19.4s 未复现；老账不变。
+
+## 2026-12-31（第五十七跑）
+- 线上第 49 天不可达（curl 12s rc=124；SSH Permission denied publickey）→ 写「没有数据可判」；
+  本地今日 search.start=0 → 无真实流量，known-missing 不新增。
+- 隔离库 logs/registry-1231.json + 8123 当前代码探针 24 本：命中 23/24、可读 19/24。
+  0 可读五本：三重门/乡土中国/一句顶一万句（章节页 Cloudflare 403 → 无结论）、我们仨（kunnu8 已知）、
+  虞运（tadu 退池中，gate 2027-01-01 09:13 才到期）。
+- 主线：ConfiguredSource fast 目录不缓存 → verify 爬完 3 页分页（3~4s），sample 又爬一遍，
+  4.5s 单本抽样预算吃光 → xbiquge.info 每本 `无结论(阶段预算用尽（未验完）)`；两次章数 312/412 矛盾。
+  修：FAST_TOC_TTL=60 + `_fast_detail()` 用 `cached("tocfast:name:url")`，独立前缀不污染 `toc:`。
+  复测：鬼吹灯可读 1→3、斗破苍穹 2/真2；直接量 probe 4.30s + sample 2.22s/ok/3669 字。
+- 判据 test_toc_full D7 组 3 项（122/0）；mutate toc 28/28 全抓、逐字节还原。
+- ship logs/ship-1231.log 34m13s：静态 58 套全绿，mutate 又被沙箱批量删除守卫误杀（7 条 基线红：[]；
+  单跑 chain 6/6、残留 1/1 全绿）；停 [1/4] 未部署（线上本不可达）；commit 后 push main。
+- 欠账：实例 49 天不可达；明天 09:13 后复核 tadu 到期；CF 403 三本仍开不了页；老账不变。

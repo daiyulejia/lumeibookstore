@@ -29,6 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 #: **仓库内置**的站点表。⚠ 部署会用仓库版本覆盖 `app/`，别往这里写运行时数据。
 CONFIG_FILE = Path(__file__).resolve().parent / "sites.json"
 TOC_TTL = 600
+#: 快速目录（只跟 3 页，给探测/抽样用）的缓存秒数。见 `_fast_detail`：
+#: 同一轮 verify→sample 必须共用一次爬取；太短会重爬，太长会让新的章数迟到。
+FAST_TOC_TTL = 60
 
 #: 目录少于这个条数就认为是"没吃饱"，值得退回通用启发式再试一次。
 MIN_TOC = 8
@@ -181,13 +184,32 @@ class ConfiguredSource(Source):
         """`full=False`（探测/抽样）：只跟 3 页、且**不写整本缓存**。"""
         if full:
             return self.get_chapters(result)
-        data = self._load_detail(result, fast=True)
+        data = self._fast_detail(result)
         if data.get("title"):
             result.title = data["title"]
         if data.get("author") and not result.author:
             result.author = data["author"]
         self._carry_chapter_note(result, data)
         return data["chapters"]
+
+    def _fast_detail(self, result: BookResult) -> dict:
+        """快速目录（只跟 3 页）的**短缓存**：同一轮 verify→sample 只爬一次。
+
+        2026-12-31：`fast=True` 原来每次现爬、完全不缓存 —— 探测刚花 3~4s
+        把分页跟完 3 页，抽样紧接着又爬一遍同一个地址，而抽样单本预算只有
+        `SAMPLE_BOOK_TIMEOUT=4.5s`，光重爬就吃光 → `www.xbiquge.info` 的
+        每本书都记 `无结论(阶段预算用尽（未验完）)`（12-18 欠账⑤）。
+        两次爬取的墙钟截断点还不同：同一本《斗破苍穹》一次 413 章、一次 213 章。
+
+        只短缓存 `FAST_TOC_TTL` 秒，且用**独立前缀 `tocfast:`** ——
+        **绝不写 `toc:` 整本缓存**：这份只跟了 3 页，拿去下载就是
+        「把 1908 章的书当 313 章交付」（12-19 D6 的相反方向）。
+        """
+        return cached(
+            f"tocfast:{self.name}:{result.url}",
+            FAST_TOC_TTL,
+            lambda: self._load_detail(result, fast=True),
+        )
 
     def get_chapters(self, result: BookResult) -> list[Chapter]:
         """取目录。书名/作者每次都回填（不能只写在被缓存的函数里）。"""
