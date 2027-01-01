@@ -1030,3 +1030,21 @@
 - ship logs/ship-1231.log 34m13s：静态 58 套全绿，mutate 又被沙箱批量删除守卫误杀（7 条 基线红：[]；
   单跑 chain 6/6、残留 1/1 全绿）；停 [1/4] 未部署（线上本不可达）；commit 后 push main。
 - 欠账：实例 49 天不可达；明天 09:13 后复核 tadu 到期；CF 403 三本仍开不了页；老账不变。
+
+## 2027-01-01（第五十八跑）
+- 线上第 50 天不可达（curl 12s rc=28；SSH Permission denied publickey）→ 写「没有数据可判」；
+  本地今日 search.start=0 → 无真实流量。
+- 隔离库 logs/registry-0101.json + 8123 当前代码探针 41 本（23+18）：命中 41/41、可读 36/41；
+  5 本 0 可读 = 3 本 Cloudflare 403（tyshu/guidaye/ddmz）+ 我们仨（kunnu8 已知）+ 追风筝的人
+  （候选 kepub.net 首页 500/书页 ReadTimeout 吃满探测 12s → 未验1 → 可达=0，欠账未修）。
+- 虞运：tadu 09:13:53 到期回池，09:14 复测 候选=1 可达=1 可读=0 正文=假1(tadu 登录墙) → 判定不变。
+- 主线（站内搜索段）：0 结果页被分类导航 / 被标签切开的空态文案认错。
+  shenyeshu `/sort/1/1/`、sudugu `/list/1/1/` 被 _BOOK_PATH 抽成 7~8 条书链接 → empty_page 前提
+  `not items` 失效 → 多打控制实验、search_shape=2（门槛 3 作废模板）；77shuku `共有<b> 0 </b>条结果`、
+  tadu「未搜索到」认不出 → FAIL_SHAPE（77shuku 12 次 / tadu 3 次）。
+  修：_is_nav_path（导航词表或两段小编号；前缀词/≥3 位编号放行）+ _EMPTY_MARKERS 加词 +
+  _looks_like_empty_result 比去标签可见文本；删 looks_like_book_url 内局部 import。
+- 反证：导航链接 5/5（抓出 1 条存活→补 /m/1/2/ 等用例）、空结果页 5/5；test_ship_chain 27/0。
+- ship logs/ship-0101.log 32m23s：静态 58 套全绿，mutate 523 条 7 条「基线红：[]」（chain×6+残留×1
+  沙箱守卫误杀，单跑全绿）→ 停 [1/4] 未部署（线上本不可达）；commit ed149b3 已 push main。
+- 欠账：实例 50 天不可达；沙箱守卫误杀 ship；慢站吃满探测预算（kepub，未修）；CF 403 三本；虞运仍在疑似无源。
