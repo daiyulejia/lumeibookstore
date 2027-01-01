@@ -855,6 +855,40 @@ _SINGLE_SEG_BOOK = re.compile(r"^/[A-Za-z0-9_\-]*?(\d{4,})/?$")
 # `.../102114/79.html`，探测时报「这个地址不是目录页」——它压根是一章正文。
 _CHAPTER_TAIL = re.compile(r"/[#\d]+\.html?$", re.I)
 
+# 导航/分类/翻页路径不能当书页（2027-01-01 实测）：
+#   shenyeshu.org 的「0 结果」页里挂着一组 `/sort/1/1/`…`/sort/8/1/`（分类导航），
+#   sududu.cc 是同一形态（7 条）。它们**包含** `/#/#/`，于是被 `_BOOK_PATH`
+#   第 3 条（无关键字纯数字两段）命中 → `_extract_book_links` 把 7~8 个分类
+#   当成"抽到 8 条书链接、但没有一条匹配关键词"：
+#     · 空结果页被记成 FAIL_EMPTY（raw=8），`_looks_like_empty_result` 的分支
+#       因为 `not items` 不成立而永远进不去；
+#     · 每搜一本站里没有的书就多打一次「关键词控制实验」（慢站白占预算）；
+#     · 控制词页面如果也带同一组导航 → `ctrl_n == real_n` → 被判成
+#       「模板不认关键词」直接作废（好站被杀）。
+#   书页的两段数字至少有一段是 3 位以上的编号（/0/143/、/index/153/153413/），
+#   而导航的分类号/页码通常是 1~2 位（/sort/1/1/）；常见导航词再兜一道。
+_NAV_TWO_SEG = re.compile(r"^/([A-Za-z][A-Za-z0-9_\-]*)/(\d+)/(\d+)/?$")
+_BOOK_KEYWORD_PREFIX = re.compile(
+    r"^/(?:book|info|b|xs|xsw|novel|read|xiao?shuo|article|html)/", re.I)
+_NAV_PATH_WORDS = frozenset((
+    "sort", "list", "rank", "top", "category", "categories", "class",
+    "fenlei", "paihang", "tag", "tags", "search", "page", "pages",
+    "user", "author", "login", "register", "history", "shelf", "bookcase",
+    "quanben", "all", "more", "channel",
+))
+
+
+def _is_nav_path(raw_path: str) -> bool:
+    """这个路径是不是站内导航（分类/翻页）而不是书页？见 `_NAV_TWO_SEG`。"""
+    m = _NAV_TWO_SEG.match(raw_path or "")
+    if not m:
+        return False
+    if _BOOK_KEYWORD_PREFIX.match(raw_path):
+        return False
+    if m.group(1).lower() in _NAV_PATH_WORDS:
+        return True
+    return len(m.group(2)) <= 2 and len(m.group(3)) <= 2
+
 
 def looks_like_book_url(u: str) -> bool:
     """这个 URL 的形状像「书页」吗？（不是章节正文页）
@@ -872,13 +906,14 @@ def looks_like_book_url(u: str) -> bool:
         「附：英文版…评论摘要」URL 正是 `.../102114/79.html`，
         探测时报「这个地址不是目录页」——它压根是一章正文。
     """
+    if _is_nav_path(urlparse(u).path or ""):
+        return False
     if _CHAPTER_TAIL.search(_path_tpl_of(u)):
         return False
     if _BOOK_PATH.search(_path_tpl_of(u)):
         return True
     # 单段形态回原始路径判（见 _SINGLE_SEG_BOOK 的注释）
     try:
-        from urllib.parse import urlparse
         return bool(_SINGLE_SEG_BOOK.match(urlparse(u).path or ""))
     except Exception:  # noqa: BLE001
         return False
@@ -1017,10 +1052,11 @@ def _clean_author(a: str) -> str:
 # 也会出现的词 —— 误判的代价是"少作废一个模板"（白打一次请求），
 # 但反过来误判的代价是"好模板被作废"（这个站的召回直接消失），不对称。
 _EMPTY_MARKERS = (
-    "没有找到", "未找到", "找不到", "没有搜到", "未搜到", "搜索不到",
-    "没有相关", "无相关", "没有匹配", "无匹配", "没有符合",
-    "搜索结果为空", "没有结果", "无结果", "暂无结果", "没有搜索到",
-    "no results", "no result", "not found", "0 条结果", "共 0 条",
+    "没有找到", "未找到", "找不到", "没有搜到", "未搜到", "未搜索到",
+    "搜索不到", "没有相关", "无相关", "没有匹配", "无匹配",
+    "没有符合", "搜索结果为空", "没有结果", "无结果", "暂无结果",
+    "没有搜索到", "no results", "no result", "not found", "0 条结果",
+    "共 0 条",
 )
 
 # 「你打太快了」的页面 —— **既不是"没这本书"，也不是"模板坏了"**（2026-10-30）。
@@ -1100,7 +1136,13 @@ def _looks_like_empty_result(html: str, keyword: str = "") -> bool:
     if not html:
         return False
     low = html.lower()
-    if any(m in low for m in _EMPTY_MARKERS):
+    # 文案常被标签切开：77shuku 的 0 结果页写的是
+    #   `搜索关键词“”，共有<b class="hot"> 0 </b>条结果`
+    # 原始 HTML 里 `0 条结果` 根本不连续，照原样 `in` 永远不中
+    # （2027-01-01 实测：真零结果页被记成"不是搜索页"）。
+    # 去标签 + 压空白后再比一次 —— 比的应该是「页面上人看到的那句话」。
+    visible = re.sub(r"\s+", " ", _TAG_RE.sub(" ", html)).lower()
+    if any(m in low or m in visible for m in _EMPTY_MARKERS):
         return True
     kw = _norm(keyword or "")
     # 只在页面前 20KB 里找 —— 文案和搜索框都在头部，正文 50 万字没必要扫。

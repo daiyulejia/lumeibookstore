@@ -85,6 +85,17 @@ NAV_ONLY_PAGE = """<html><body>
 <a href="/">首页</a> <a href="/login.html">登录</a>
 <a href="/sort/1/">玄幻</a></body></html>"""
 
+# 2027-01-01 线上实测形态（shenyeshu.org / sududu.cc）：
+# 站里没有这本书时，搜索页回「0 本」的空结果页，但页面顶部那组分类导航
+# `/sort/1/1/`…`/sort/8/1/` 是**同模板的两段小编号路径**，会被当成 8 条书链接。
+SORT_NAV_PAGE = """<html><head><title>追风筝的人搜索结果_深夜书屋</title></head><body>
+<nav class="nav"><a href="/sort/1/1/">玄幻</a><a href="/sort/2/1/">武侠</a>
+<a href="/sort/3/1/">种田</a><a href="/sort/4/1/">历史</a>
+<a href="/sort/5/1/">科幻</a><a href="/sort/6/1/">游戏</a>
+<a href="/sort/7/1/">顶美</a><a href="/sort/8/1/">其他</a></nav>
+<article><h2>查询到“追风筝的人”有关的小说有“0”本！</h2></article>
+</body></html>"""
+
 
 def main() -> int:
     print("=" * 62)
@@ -103,6 +114,20 @@ def main() -> int:
           RS.looks_like_book_url("https://www.384g.com/html/102/102114/79.html") is False)
     check("翻页 /page/2/ → 不像", RS.looks_like_book_url("https://x.com/page/2/") is False)
     check("作者页 /author/12/ → 不像", RS.looks_like_book_url("https://x.com/author/12/") is False)
+    # 2027-01-01：分类导航 `/sort/1/1/`（前缀+两段小编号）→ 不像；
+    # 真实书页 `/index/153/153413/`（至少一段 3 位以上编号）→ 仍然像。
+    check("分类导航 /sort/1/1/ → 不像", RS.looks_like_book_url("https://www.shenyeshu.org/sort/1/1/") is False)
+    check("列表导航 /list/1/1/ → 不像", RS.looks_like_book_url("https://www.sudugu.cc/list/1/1/") is False)
+    check("书页 /index/153/153413/ → 像（导航判据不能一刀切）",
+          RS.looks_like_book_url("https://www.axxsw.net/index/153/153413/") is True)
+    # 前缀不在导航词表里时只靠「两段都是小编号」兜底（AND 不是 OR）——
+    # 这两条是突变「导航判据不认两段小编号」存活时补上的牙。
+    check("未知前缀 /m/1/2/ → 不像（只靠编号规则）",
+          RS.looks_like_book_url("https://www.a.com/m/1/2/") is False)
+    check("未知前缀 /abc/3/4/ → 不像（只靠编号规则）",
+          RS.looks_like_book_url("https://www.a.com/abc/3/4/") is False)
+    check("未知前缀 /abc/123/45/ → 像（只一段大编号，不能一刀切）",
+          RS.looks_like_book_url("https://www.a.com/abc/123/45/") is True)
 
     print("\n── 2. _extract_book_links：书赢、章节输、导航出局 ──")
     base = "https://www.fakesite.com/search.php?q=%E5%96%B5"
@@ -124,6 +149,12 @@ def main() -> int:
     check("只有导航的页面 → 空列表",
           RS._extract_book_links(NAV_ONLY_PAGE, base) == [],
           str(RS._extract_book_links(NAV_ONLY_PAGE, base)))
+    # 2027-01-01：分类导航 `/sort/1/1/`（同模板、两段小编号）不是书
+    _nav_items = RS._extract_book_links(SORT_NAV_PAGE, "https://www.shenyeshu.org/")
+    check("★ 分类导航 /sort/1/1/… 不算书链接（0 结果页不许抽出 8 条）",
+          _nav_items == [], str(_nav_items))
+    check("★ 这页是空结果页（关键词回显在标题里）",
+          RS._looks_like_empty_result(SORT_NAV_PAGE, "追风筝的人") is True)
 
     print("\n── 3. build_url：模板拼 URL（搜索的起点）──")
     from app import sitelearn as SL
@@ -573,6 +604,51 @@ def main() -> int:
           int(_mark.get("search_shape") or 0) == 0
           and bool((_mark.get("search_tpl") or "").strip()),
           f"shape={_mark.get('search_shape')} tpl={_mark.get('search_tpl')!r}")
+
+    # 2027-01-01 补两条空态文案的盲区（都来自线上实测）：
+    #   ① 77shuku：`共有<b class="hot"> 0 </b>条结果` —— 标签把「0 条结果」切开，
+    #      只在原始 HTML 里 `in` 永远不中 → 真零结果页被记成「不是搜索页」；
+    #   ② 塔读：「很抱歉，未搜索到相关的作品」—— 词表里只有「未搜到/没有搜到」。
+    split_marker = ("<html><body><h1>搜索关键词“”，共有"
+                    "<b class=\"hot\"> 0 </b>条结果</h1></body></html>")
+    tadu_empty = ("<html><body><p class=\"search_tp\">未搜索到相关的结果</p>"
+                  "<p>很抱歉，未搜索到相关的作品</p></body></html>")
+    check("★ 空态文案被标签切开（共有<b> 0 </b>条结果）也认得出",
+          RS._looks_like_empty_result(split_marker, "zzqq") is True)
+    check("★ 「未搜索到相关的结果」也认得出",
+          RS._looks_like_empty_result(tadu_empty, "zzqq") is True)
+
+    # 2027-01-01 端到端：0 结果页带分类导航（shenyeshu / sududu 形态）——
+    # 修前：8 个分类被当书链接 → 触发控制实验（多打 1 个请求）→ 控制词页
+    # 也带同一组导航 → 判成「模板不认关键词」→ 模板被作废；
+    # 修后：items=0、空结果页、记 search_miss、**不多打控制实验**。
+    _nav_calls: list[str] = []
+
+    def nav_fetch(url, **kw):
+        _nav_calls.append(url)
+        return (SORT_NAV_PAGE, url)
+
+    R.note_site("navzero.com", ok=True, search_tpl="/search/?searchkey={kw}")
+    R.flush()
+    RS.fetch_text = nav_fetch
+    try:
+        _one = RS.RegistrySource()._search_one
+        for _ in range(2):
+            _one("navzero.com", {"search_tpl": "/search/?searchkey={kw}"},
+                 "追风筝的人")
+        _nav = R.known_site("navzero.com")
+    finally:
+        RS.fetch_text = real_fetch
+
+    check("★ 带分类导航的 0 结果页：记 search_miss、不记形态失败/不认词",
+          int(_nav.get("search_miss") or 0) == 2
+          and int(_nav.get("search_shape") or 0) == 0
+          and int(_nav.get("search_kwblind") or 0) == 0
+          and bool((_nav.get("search_tpl") or "").strip()),
+          f"miss={_nav.get('search_miss')} shape={_nav.get('search_shape')} "
+          f"kwblind={_nav.get('search_kwblind')} tpl={_nav.get('search_tpl')!r}")
+    check("★ 不多打「关键词控制实验」（2 次搜索只发 2 个请求）",
+          len(_nav_calls) == 2, f"实际请求 {len(_nav_calls)} 次")
 
     # 反向：真的"打开的不是搜索页"（没有空态文案、也不回显关键词）照样要死
     RS.fetch_text = empty_fetch

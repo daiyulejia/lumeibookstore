@@ -49,6 +49,14 @@ OK = [
     ("https://www.a.com/read/998877/", "read 系"),
     ("https://www.a.com/novel/123456/", "novel 系"),
     ("https://www.a.com/123456/", "单段大编号"),
+    # 2027-01-01：导航判据（`_is_nav_path`）不能误杀真实书页 ——
+    # 它们都是「文字前缀 + 两段编号」，区别在于**至少有一段是 3 位以上编号**。
+    ("https://www.axxsw.net/index/153/153413/", "axxsw 书页（前缀+两段大编号）"),
+    ("https://m.dquanben.com/xiazai/39/39217/", "dquanben 书页"),
+    ("https://www.xkushu.org/35zwhtml/51/51246/", "xkushu 书页"),
+    ("https://www.jnsxs.org/infos/21378/2/", "jnsxs 书页"),
+    # 编号规则是「两段都是小编号」才算导航，不能只看其中一段（AND 不是 OR）。
+    ("https://www.a.com/abc/123/45/", "未知前缀、一段大编号（不能一刀切）"),
 ]
 for u, desc in OK:
     check(looks_like_book_url(u), True, f"{desc} 应判为书页")
@@ -78,6 +86,18 @@ NAV = [
     ("https://www.a.com/user/888/", "用户页"),
     ("https://www.a.com/rank/1/", "榜单分页"),
     ("https://www.a.com/12/", "两位页码"),
+    # 2027-01-01 实测：shenyeshu.org / sududu.cc 的「0 结果页」里，
+    # 分类导航是 `/sort/1/1/`、`/list/1/1/`（前缀 + 两段小编号）。
+    # 它们包含 `/#/#/` → 被 `_BOOK_PATH` 第 3 条命中 → 8 个分类被当成
+    # 「8 条书链接、没有一条匹配关键词」。
+    ("https://www.shenyeshu.org/sort/1/1/", "分类导航（两段小编号）"),
+    ("https://www.sudugu.cc/list/1/1/", "列表导航（两段小编号）"),
+    ("https://www.a.com/rank/1/2/", "榜单分页（两段小编号）"),
+    ("https://www.a.com/category/12/3/", "分类分页（两段小编号）"),
+    # 前缀不在导航词表里时，只能靠「两段都是小编号」兜底 ——
+    # 少了这条，`/m/1/2/` 这种非书页又会被当成书页（突变存活抓出来的）。
+    ("https://www.a.com/m/1/2/", "未知前缀的两段小编号（只靠编号规则）"),
+    ("https://www.a.com/abc/3/4/", "未知前缀的两段小编号"),
 ]
 for u, desc in NAV:
     check(looks_like_book_url(u), False, f"{desc} 不该判为书页")

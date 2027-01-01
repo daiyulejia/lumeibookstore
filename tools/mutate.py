@@ -2316,8 +2316,40 @@ MUTATIONS: list[Mutation] = [
              REGSRC_TEST),
     Mutation("空结果页", "只认关键词回显，不认空态文案",
              REGSRC,
-             "    if any(m in low for m in _EMPTY_MARKERS):",
+             "    if any(m in low or m in visible for m in _EMPTY_MARKERS):",
              "    if False:",
+             REGSRC_TEST),
+
+    # ---------------- 导航链接不是书（2027-01-01 复盘）----------------
+    # 线上实测：shenyeshu.org / sududu.cc 的「0 结果」页把 `/sort/1/1/` 这组
+    # 分类导航抽成 7~8 条书链接 → 空结果页被记成 FAIL_EMPTY、每本书多打一次
+    # 控制实验、控制词页也带同一组导航时还会被判成「模板不认关键词」作废。
+    # 另一半：空态文案被标签切开（77shuku `共有<b> 0 </b>条结果`）或写成
+    # 「未搜索到」（塔读）时认不出 → 真零结果页被记成「不是搜索页」。
+    Mutation("导航链接", "导航路径又当书页（/sort/1/1/ 抽出 8 条分类）",
+             REGSRC,
+             '    if _is_nav_path(urlparse(u).path or ""):\n        return False\n',
+             '    if False:\n        return False\n',
+             REGSRC_TEST),
+    Mutation("导航链接", "导航判据不认两段小编号（/sort/1/1/ 漏网）",
+             REGSRC,
+             "    return len(m.group(2)) <= 2 and len(m.group(3)) <= 2",
+             "    return False",
+             REGSRC_TEST),
+    Mutation("导航链接", "导航判据一刀切（/index/153/153413/ 真实书页被误杀）",
+             REGSRC,
+             "    return len(m.group(2)) <= 2 and len(m.group(3)) <= 2",
+             "    return True",
+             REGSRC_TEST),
+    Mutation("导航链接", "空态文案只在原始 HTML 里找（被标签切开的 0 条结果不中）",
+             REGSRC,
+             "    if any(m in low or m in visible for m in _EMPTY_MARKERS):",
+             "    if any(m in low for m in _EMPTY_MARKERS):",
+             REGSRC_TEST),
+    Mutation("导航链接", "词表不认「未搜索到」（塔读空结果页又成不是搜索页）",
+             REGSRC,
+             '    "没有找到", "未找到", "找不到", "没有搜到", "未搜到", "未搜索到",',
+             '    "没有找到", "未找到", "找不到", "没有搜到", "未搜到",',
              REGSRC_TEST),
 
     # ---------------- 「源池=A→B」：这次搜索顺手废掉了几个源（2026-10-30）------
